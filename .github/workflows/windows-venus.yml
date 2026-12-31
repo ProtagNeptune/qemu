@@ -24,7 +24,7 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
-            make diffutils tar unzip git curl
+            make diffutils unzip git
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-glib2
             mingw-w64-ucrt-x86_64-ninja
@@ -74,7 +74,7 @@ jobs:
           ../configure --target-list=x86_64-softmmu --disable-download --disable-rust \
             --disable-docs --disable-plugins --enable-whpx --enable-opengl \
             --enable-virglrenderer --enable-sdl --enable-dbus-display -Ddebug=false
-          grep -E '^#define CONFIG_VIRGL_WIN32_BLOB 1' config-host.h
+          grep -E '^#define[[:space:]]+CONFIG_VIRGL_WIN32_BLOB([[:space:]]+1)?[[:space:]]*$' config-host.h
           ninja -j "$(nproc)" qemu-system-x86_64.exe
           ./qemu-system-x86_64.exe --version
           ./qemu-system-x86_64.exe -display help > backends.txt 2>&1
