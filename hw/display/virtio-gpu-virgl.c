@@ -23,6 +23,9 @@
 #include "ui/egl-helpers.h"
 
 #include <virglrenderer.h>
+#ifdef CONFIG_VIRGL_WIN32_BLOB
+#include "virtio-gpu-vkread.h"
+#endif
 
 /*
  * VIRGL_CHECK_VERSION available since libvirglrenderer 1.0.1 and was fixed
@@ -62,6 +65,265 @@ virtio_gpu_virgl_find_resource(VirtIOGPU *g, uint32_t resource_id)
 
     return container_of(res, struct virtio_gpu_virgl_resource, base);
 }
+
+#ifdef CONFIG_VIRGL_WIN32_BLOB
+/*
+ * Windows has no dmabuf, so a blob scanout cannot be handed to the display
+ * as a texture (virtio_gpu_update_dmabuf is a stub there and the window
+ * stayed black). Show it through a plain 2D surface instead: a host copy of
+ * the framebuffer, refreshed on demand for direct viewers. The copy comes
+ * from the guest pages (guest blobs), from QEMU's mapping (host blobs the
+ * guest mapped) or, for GPU-only memory, through a Vulkan readback.
+ */
+typedef struct VirglBlobShadow {
+    bool active;
+    uint32_t resource_id;
+    uint8_t *buf;
+    size_t len;
+    uint32_t offset;
+    /*
+     * The blob was just flipped to zero-copy listeners on SET_SCANOUT_BLOB:
+     * the guest's RESOURCE_FLUSH of the same frame that follows adds nothing.
+     */
+    bool flipped;
+    /*
+     * Every listener shows the blob itself (zero copy), so the shadow is
+     * not refreshed per frame; stale: it must be before anyone reads it.
+     */
+    bool zero_copy;
+    bool stale;
+} VirglBlobShadow;
+
+static VirglBlobShadow virgl_blob_shadow[VIRTIO_GPU_MAX_SCANOUTS];
+
+/*
+ * Imports of GPU-only blobs, kept across SET_SCANOUT_BLOB: the guest flips
+ * between a few framebuffers (three for Windows' DWM), and importing one
+ * costs far more than the copy. Dropped when the resource goes away.
+ */
+typedef struct VirglVkReadEntry {
+    uint32_t resource_id;
+    uint32_t offset;
+    size_t len;
+    uint64_t last_use;
+    VkRead *vk;
+} VirglVkReadEntry;
+
+static VirglVkReadEntry virgl_vkread_cache[8];
+static uint64_t virgl_vkread_clock;
+
+static VkRead *virgl_vkread_get(uint32_t resource_id, uint32_t offset, size_t len)
+{
+    VirglVkReadEntry *e, *slot = &virgl_vkread_cache[0];
+    struct virgl_renderer_win32_export ex;
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(virgl_vkread_cache); i++) {
+        e = &virgl_vkread_cache[i];
+        if (e->vk && e->resource_id == resource_id && e->offset == offset &&
+            e->len == len) {
+            e->last_use = ++virgl_vkread_clock;
+            return e->vk;
+        }
+        if (!e->vk || (slot->vk && e->last_use < slot->last_use)) {
+            slot = e;
+        }
+    }
+    if (virgl_renderer_resource_export_win32(resource_id, &ex)) {
+        error_report("virtio-gpu: blob %d has no Win32 handle", resource_id);
+        return NULL;
+    }
+    if (slot->vk) {
+        vkread_free(slot->vk);
+    }
+    slot->vk = vkread_import(&ex, offset, len);
+    slot->resource_id = resource_id;
+    slot->offset = offset;
+    slot->len = len;
+    slot->last_use = ++virgl_vkread_clock;
+    return slot->vk;
+}
+
+static void virgl_vkread_forget(uint32_t resource_id)
+{
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(virgl_vkread_cache); i++) {
+        VirglVkReadEntry *e = &virgl_vkread_cache[i];
+
+        if (e->vk && e->resource_id == resource_id) {
+            vkread_free(e->vk);
+            e->vk = NULL;
+        }
+    }
+}
+
+/*
+ * A host blob the guest has mapped (RESOURCE_MAP_BLOB) is already mapped in
+ * QEMU, and virglrenderer refuses a second virgl_renderer_resource_map().
+ * Read through that mapping; it is looked up on every copy because the
+ * guest can unmap it.
+ */
+static uint8_t *virgl_blob_host_ptr(struct virtio_gpu_virgl_resource *res)
+{
+    if (res->mr) {
+        return memory_region_get_ram_ptr(res->mr);
+    }
+    return res->map_fixed;
+}
+
+static bool virgl_blob_shadow_copy(VirtIOGPU *g, VirglBlobShadow *s)
+{
+    struct virtio_gpu_simple_resource *res;
+    uint8_t *src;
+
+    res = virtio_gpu_find_resource(g, s->resource_id);
+    if (!res) {
+        return false;
+    }
+    trace_virtio_gpu_blob_shadow_copy(s->resource_id);
+    if (res->iov_cnt) {
+        return iov_to_buf(res->iov, res->iov_cnt, s->offset,
+                          s->buf, s->len) == s->len;
+    }
+    src = virgl_blob_host_ptr(container_of(res,
+                                          struct virtio_gpu_virgl_resource,
+                                          base));
+    if (src) {
+        memcpy(s->buf, src + s->offset, s->len);
+        return true;
+    }
+
+    VkRead *vk = virgl_vkread_get(s->resource_id, s->offset, s->len);
+
+    return vk && vkread_copy(vk, s->buf);
+}
+
+static void virgl_blob_free_pixels(pixman_image_t *image, void *data)
+{
+    g_free(data);
+}
+
+/*
+ * Zero-copy blob scanouts (Qorral): every scanout buffer's memory is exported
+ * once and handed to display listeners that import it into their own Vulkan
+ * device on the same GPU (QemuWin32Blob, dpy_win32_blob_flip). An entry
+ * lives until the guest frees the resource; one without a handle marks a
+ * buffer that cannot be exported (guest memory), so it is not retried.
+ */
+static GHashTable *virgl_w32blobs; /* resource id -> QemuWin32Blob */
+
+static void virgl_w32blob_free(gpointer p)
+{
+    QemuWin32Blob *b = p;
+
+    if (b->handle) {
+        CloseHandle(b->handle);
+    }
+    g_free(b);
+}
+
+static const QemuWin32Blob *virgl_w32blob_get(uint32_t resource_id,
+                                              const struct virtio_gpu_framebuffer *fb,
+                                              uint32_t width, uint32_t height)
+{
+    struct virgl_renderer_win32_export ex;
+    QemuWin32Blob *b;
+
+    if (!virgl_w32blobs) {
+        virgl_w32blobs = g_hash_table_new_full(NULL, NULL, NULL,
+                                               virgl_w32blob_free);
+    }
+    b = g_hash_table_lookup(virgl_w32blobs, GUINT_TO_POINTER(resource_id));
+    if (!b) {
+        b = g_new0(QemuWin32Blob, 1);
+        b->resource_id = resource_id;
+        if (!virgl_renderer_resource_export_win32(resource_id, &ex)) {
+            b->handle = ex.handle;
+            b->allocation_size = ex.allocation_size;
+            b->memory_type_index = ex.memory_type_index;
+            b->flags = ex.flags;
+            memcpy(b->device_uuid, ex.device_uuid, sizeof(b->device_uuid));
+            memcpy(b->driver_uuid, ex.driver_uuid, sizeof(b->driver_uuid));
+            if (ex.flags & VIRGL_RENDERER_WIN32_HANDLE_IMAGE) {
+                const uint32_t im[] = {
+                    ex.image_flags, ex.image_type, ex.image_format,
+                    ex.image_width, ex.image_height, ex.image_depth,
+                    ex.image_mip_levels, ex.image_array_layers,
+                    ex.image_samples, ex.image_tiling, ex.image_usage,
+                    ex.image_sharing_mode, ex.image_handle_types,
+                };
+
+                QEMU_BUILD_BUG_ON(sizeof(im) != sizeof(b->image));
+                memcpy(b->image, im, sizeof(im));
+                b->n_image = ARRAY_SIZE(im);
+            }
+        }
+        g_hash_table_insert(virgl_w32blobs, GUINT_TO_POINTER(resource_id), b);
+    }
+    if (!b->handle) {
+        return NULL;
+    }
+    if (b->offset != fb->offset || b->width != width || b->height != height ||
+        b->stride != fb->stride || b->format != fb->format) {
+        b->offset = fb->offset;
+        b->width = width;
+        b->height = height;
+        b->stride = fb->stride;
+        b->format = fb->format;
+        b->generation++;
+    }
+    if (b->offset + (uint64_t)b->stride * b->height > b->allocation_size) {
+        return NULL;
+    }
+    return b;
+}
+
+static const QemuWin32Blob *virgl_w32blob_lookup(uint32_t resource_id)
+{
+    QemuWin32Blob *b = virgl_w32blobs ?
+        g_hash_table_lookup(virgl_w32blobs, GUINT_TO_POINTER(resource_id)) : NULL;
+
+    return b && b->handle ? b : NULL;
+}
+
+/* The scanout shows something else now (or nothing). */
+static void virgl_blob_scanout_off(VirtIOGPU *g, int idx)
+{
+    VirglBlobShadow *s = &virgl_blob_shadow[idx];
+    QemuConsole *con = g->parent_obj.scanout[idx].con;
+
+    s->buf = NULL; /* the pixman image owns the pixels */
+    s->active = false;
+    s->zero_copy = false;
+    s->stale = false;
+    if (con) {
+        qemu_console_win32_blob_flip(con, NULL, 0, 0, 0, 0);
+    }
+}
+
+/* A resource goes away: drop every copy and every export of it. */
+static void virgl_blob_forget(VirtIOGPU *g, uint32_t resource_id)
+{
+    int i;
+
+    for (i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
+        if (virgl_blob_shadow[i].resource_id == resource_id) {
+            virgl_blob_scanout_off(g, i);
+        }
+    }
+    for (i = 0; i < g->parent_obj.conf.max_outputs; i++) {
+        if (g->parent_obj.scanout[i].con) {
+            qemu_console_win32_blob_forget(g->parent_obj.scanout[i].con,
+                                           resource_id);
+        }
+    }
+    if (virgl_w32blobs) {
+        g_hash_table_remove(virgl_w32blobs, GUINT_TO_POINTER(resource_id));
+    }
+    virgl_vkread_forget(resource_id);
+}
+#endif
 
 #if VIRGL_RENDERER_CALLBACKS_VERSION >= 4
 static void *
@@ -445,6 +707,9 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
     }
 #endif
 
+#ifdef CONFIG_VIRGL_WIN32_BLOB
+    virgl_blob_forget(g, res->base.resource_id);
+#endif
     virtio_gpu_disable_scanout_for_resource(g, res->base.resource_id);
 
     virgl_renderer_force_ctx_0();
@@ -562,6 +827,34 @@ static void virgl_cmd_resource_flush(VirtIOGPU *g,
         if (g->parent_obj.scanout[i].resource_id != rf.resource_id) {
             continue;
         }
+#ifdef CONFIG_VIRGL_WIN32_BLOB
+        if (virgl_blob_shadow[i].active &&
+            virgl_blob_shadow[i].resource_id == rf.resource_id) {
+            VirglBlobShadow *sh = &virgl_blob_shadow[i];
+            const QemuWin32Blob *blob = virgl_w32blob_lookup(rf.resource_id);
+
+            if (blob && !sh->flipped) {
+                sh->zero_copy =
+                    qemu_console_win32_blob_flip(g->parent_obj.scanout[i].con,
+                                                 blob, rf.r.x, rf.r.y,
+                                                 rf.r.width, rf.r.height);
+            }
+            sh->flipped = false;
+            if (sh->zero_copy) {
+                trace_virtio_gpu_blob_shadow_skip(rf.resource_id);
+                sh->stale = true; /* copied when someone reads it */
+                continue;
+            }
+            sh->stale = !virgl_blob_shadow_copy(g, sh);
+            if (sh->stale) {
+                cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+                return;
+            }
+            qemu_console_update(g->parent_obj.scanout[i].con, rf.r.x, rf.r.y,
+                                rf.r.width, rf.r.height);
+            continue;
+        }
+#endif
         virtio_gpu_rect_update(g, i, rf.r.x, rf.r.y, rf.r.width, rf.r.height);
     }
 }
@@ -587,6 +880,9 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
     g->parent_obj.enable = 1;
 
     if (!ss.resource_id) {
+#ifdef CONFIG_VIRGL_WIN32_BLOB
+        virgl_blob_scanout_off(g, ss.scanout_id);
+#endif
         virtio_gpu_disable_scanout(g, ss.scanout_id);
         return;
     }
@@ -616,6 +912,9 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
     }
 
     virtio_gpu_release_scanout_dmabuf(g, ss.scanout_id);
+#ifdef CONFIG_VIRGL_WIN32_BLOB
+    virgl_blob_scanout_off(g, ss.scanout_id);
+#endif
 
     qemu_console_resize(g->parent_obj.scanout[ss.scanout_id].con,
                         ss.r.width, ss.r.height);
@@ -1016,6 +1315,9 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
     }
 
     if (ss.resource_id == 0) {
+#ifdef CONFIG_VIRGL_WIN32_BLOB
+        virgl_blob_scanout_off(g, ss.scanout_id);
+#endif
         virtio_gpu_disable_scanout(g, ss.scanout_id);
         return;
     }
@@ -1033,12 +1335,14 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
         return;
     }
+#ifndef CONFIG_VIRGL_WIN32_BLOB
     if (res->base.dmabuf_fd < 0) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: resource not backed by dmabuf %d\n",
                       __func__, ss.resource_id);
         cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
         return;
     }
+#endif
 
     if (!virtio_gpu_scanout_blob_to_fb(&fb, &ss, res->base.blob_size)) {
         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
@@ -1046,6 +1350,76 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
     }
 
     g->parent_obj.enable = 1;
+#ifdef CONFIG_VIRGL_WIN32_BLOB
+    {
+        VirglBlobShadow *sh = &virgl_blob_shadow[ss.scanout_id];
+        struct virtio_gpu_scanout *so = &g->parent_obj.scanout[ss.scanout_id];
+        size_t len = (size_t)fb.stride * ss.r.height;
+        pixman_image_t *img;
+
+        if ((uint64_t)fb.stride * ss.r.height > SIZE_MAX || fb.stride % 4) {
+            cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+            return;
+        }
+        sh->resource_id = ss.resource_id;
+        sh->offset = fb.offset;
+        {
+            const QemuWin32Blob *blob = virgl_w32blob_get(ss.resource_id, &fb,
+                                                          ss.r.width, ss.r.height);
+
+            /* Flip first: zero-copy listeners show the frame right away. */
+            sh->zero_copy = qemu_console_win32_blob_flip(so->con, blob, 0, 0,
+                                                         ss.r.width, ss.r.height);
+            sh->flipped = blob != NULL;
+        }
+        if (!sh->buf || sh->len != len || !so->ds ||
+            surface_data(so->ds) != (void *)sh->buf ||
+            surface_width(so->ds) != ss.r.width ||
+            surface_height(so->ds) != ss.r.height ||
+            surface_stride(so->ds) != fb.stride ||
+            surface_format(so->ds) != fb.format) {
+            sh->buf = g_try_malloc0(len);
+            if (!sh->buf) {
+                virgl_blob_scanout_off(g, ss.scanout_id);
+                cmd->error = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+                return;
+            }
+            sh->len = len;
+            img = pixman_image_create_bits(fb.format, ss.r.width, ss.r.height,
+                                           (uint32_t *)sh->buf, fb.stride);
+            if (!img) {
+                g_free(sh->buf);
+                virgl_blob_scanout_off(g, ss.scanout_id);
+                cmd->error = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+                return;
+            }
+            pixman_image_set_destroy_function(img, virgl_blob_free_pixels,
+                                              sh->buf);
+            sh->stale = sh->zero_copy || !virgl_blob_shadow_copy(g, sh);
+            so->ds = qemu_create_displaysurface_pixman(img);
+            pixman_image_unref(img);
+            /* Leave GL scanout mode (a virgl scanout during boot set it), or
+             * a GL display keeps drawing the old texture and ignores us. */
+            qemu_console_gl_scanout_disable(so->con);
+            qemu_console_set_surface(so->con, so->ds);
+        } else if (sh->zero_copy) {
+            trace_virtio_gpu_blob_shadow_skip(ss.resource_id);
+            sh->stale = true; /* copied when someone reads it */
+        } else {
+            sh->stale = !virgl_blob_shadow_copy(g, sh);
+            qemu_console_update_full(so->con);
+        }
+        if (!sh->zero_copy && sh->stale) {
+            virgl_blob_scanout_off(g, ss.scanout_id);
+            virtio_gpu_disable_scanout(g, ss.scanout_id);
+            cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+            return;
+        }
+        sh->active = true;
+        virtio_gpu_update_scanout(g, ss.scanout_id, &res->base, &fb, &ss.r);
+        return;
+    }
+#endif
     if (virtio_gpu_update_dmabuf(g, ss.scanout_id, &res->base, &fb, &ss.r)) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: failed to update dmabuf\n",
                       __func__);
@@ -1056,6 +1430,21 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
     virtio_gpu_update_scanout(g, ss.scanout_id, &res->base, &fb, &ss.r);
 }
 #endif
+
+void virtio_gpu_virgl_update_display(VirtIOGPU *g)
+{
+#ifdef CONFIG_VIRGL_WIN32_BLOB
+    int i;
+
+    for (i = 0; i < g->parent_obj.conf.max_outputs; i++) {
+        VirglBlobShadow *sh = &virgl_blob_shadow[i];
+
+        if (sh->active && sh->stale && sh->buf) {
+            sh->stale = !virgl_blob_shadow_copy(g, sh);
+        }
+    }
+#endif
+}
 
 void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
                                       struct virtio_gpu_ctrl_command *cmd)
@@ -1435,6 +1824,9 @@ void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g)
     int i;
 
     for (i = 0; i < g->parent_obj.conf.max_outputs; i++) {
+#ifdef CONFIG_VIRGL_WIN32_BLOB
+        virgl_blob_scanout_off(g, i);
+#endif
         virtio_gpu_disable_scanout(g, i);
     }
 }

@@ -2531,6 +2531,19 @@ config_host_data.set('CONFIG_PNG', png.found())
 config_host_data.set('CONFIG_VNC', vnc.found())
 config_host_data.set('CONFIG_VNC_JPEG', jpeg.found())
 config_host_data.set('CONFIG_VNC_SASL', sasl.found())
+have_virgl_win32_blob = false
+if host_os == 'windows' and virgl.found() and opengl.found()
+  have_virgl_win32_blob = cc.links('''
+    #include <virglrenderer.h>
+    #include <vulkan/vulkan.h>
+    int main(void) {
+        struct virgl_renderer_win32_export ex;
+        ex.image_handle_types = VIRGL_RENDERER_WIN32_HANDLE_IMAGE;
+        return virgl_renderer_resource_export_win32(0, &ex);
+    }
+  ''', dependencies: virgl, name: 'virglrenderer Win32 Vulkan blob export')
+  config_host_data.set('CONFIG_VIRGL_WIN32_BLOB', have_virgl_win32_blob)
+endif
 if virgl.found()
   config_host_data.set('VIRGL_VERSION_MAJOR', virgl.version().split('.')[0])
   config_host_data.set('VIRGL_VERSION_MINOR', virgl.version().split('.')[1])
