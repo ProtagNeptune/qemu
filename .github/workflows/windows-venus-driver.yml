@@ -1,0 +1,75 @@
+name: Windows Venus guest driver
+on:
+  push:
+    branches: [windows-venus]
+    paths:
+      - .github/windows-venus-driver/**
+      - .github/workflows/windows-venus-driver.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'ProtagNeptune/qemu'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: fork
+          sparse-checkout: .github/windows-venus-driver
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Aleksanaa/Venera
+          ref: c71bd5dab85817490aac7e2b1ff83b3b2af72beb # v0.2.5
+          persist-credentials: false
+          path: venera
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Apply the changes
+        working-directory: venera
+        run: git apply --verbose ../fork/.github/windows-venus-driver/*.patch
+      - name: Fetch the WDK and SDK headers
+        working-directory: venera
+        run: sh cmake/fetch-winkits.sh
+      # The guest accepts any signature in test mode. The key is discarded.
+      - name: Build the driver
+        working-directory: venera
+        run: |
+          set -euo pipefail
+          openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=Windows Venus test signing" \
+            -addext extendedKeyUsage=codeSigning -keyout "$RUNNER_TEMP/kmd.key" -out "$RUNNER_TEMP/kmd.crt"
+          openssl pkcs12 -export -passout pass: -inkey "$RUNNER_TEMP/kmd.key" -in "$RUNNER_TEMP/kmd.crt" \
+            -out "$RUNNER_TEMP/kmd.pfx"
+          cat > "$RUNNER_TEMP/build.sh" <<'EOF'
+          set -eu
+          cmake -S kmd -B "$1" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/clang-cl-kmd.cmake" \
+            -DVENERA_KMD_SIGN_PFX="$RUNNER_TEMP/kmd.pfx"
+          ninja -C "$1"
+          EOF
+          mkdir -p ../dist
+          nix develop -c sh "$RUNNER_TEMP/build.sh" build/kmd
+          cp build/kmd/signed/viogpu3d.sys ../dist/viogpu3d.sys
+          # The same driver with its messages on COM1, to find out why a start fails.
+          dir=kmd/yttrium/viogpu/viogpu3d
+          sed -i 's|^//#define COM_DEBUG 1|#define COM_DEBUG 1|' "$dir/trace.h"
+          sed -i 's|WRITE_PORT_BUFFER_UCHAR(RHEL_DEBUG_PORT, (PUCHAR)buf, (ULONG)len);|for (size_t i = 0; i < len; i++) WRITE_PORT_UCHAR(RHEL_DEBUG_PORT, (UCHAR)buf[i]);|' "$dir/driver.cpp"
+          grep -n '^#define COM_DEBUG 1' "$dir/trace.h"
+          grep -n 'WRITE_PORT_UCHAR(RHEL_DEBUG_PORT, (UCHAR)buf\[i\])' "$dir/driver.cpp"
+          nix develop -c sh "$RUNNER_TEMP/build.sh" build/kmd-serial
+          cp build/kmd-serial/signed/viogpu3d.sys ../dist/viogpu3d-serial.sys
+          cp LICENSE ../dist/LICENSE.Venera
+          cp kmd/yttrium/LICENSE ../dist/LICENSE.yttrium
+          cp kmd/yttrium/viogpu/LICENSE ../dist/LICENSE.viogpu
+          cp kmd/yttrium/VirtIO/LICENSE ../dist/LICENSE.VirtIO
+          ls -l ../dist
+          sha256sum ../dist/*.sys
+      - name: Save the driver for local testing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-venus-driver-x64
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
