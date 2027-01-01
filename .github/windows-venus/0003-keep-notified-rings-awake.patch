@@ -1,0 +1,30 @@
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index c8ca99d..8663ad3 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -379,7 +379,16 @@ vkr_ring_thread(void *arg)
+    while (ring->started) {
+       bool wait = false;
+       if (vkr_ring_now() >= last_submit + ring->idle_timeout) {
+-         ring->pending_notify = false;
++         /* After a notification the driver sends no other one for the length of
++          * the idle timeout. Stay awake for that long, also when it arrives
++          * while the ring is still awake.
++          */
++         if (atomic_exchange(&ring->pending_notify, false)) {
++            last_submit = vkr_ring_now();
++            relax_iter = 0;
++            continue;
++         }
++
+          vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          wait = ring->buffer.cur == vkr_ring_load_tail(ring);
+          if (!wait)
+@@ -398,6 +407,7 @@ vkr_ring_thread(void *arg)
+                goto out;
+             }
+          }
++         ring->pending_notify = false;
+          vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          mtx_unlock(&ring->mutex);
+ 
