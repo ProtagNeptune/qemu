@@ -73,7 +73,7 @@ jobs:
           cd build
           ../configure --target-list=x86_64-softmmu --disable-download --disable-rust \
             --disable-docs --disable-plugins --enable-whpx --enable-opengl \
-            --enable-virglrenderer --enable-sdl --enable-dbus-display -Ddebug=false
+            --enable-virglrenderer --enable-sdl --enable-dbus-display -Ddebug=false -Dpkgversion="windows-venus-$(git rev-parse --short HEAD)"
           grep -E '^#define[[:space:]]+CONFIG_VIRGL_WIN32_BLOB([[:space:]]+1)?[[:space:]]*$' config-host.h
           ninja -j "$(nproc)" qemu-system-x86_64.exe
       - name: Save the emulator for local testing
