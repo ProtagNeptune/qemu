@@ -63,7 +63,7 @@ jobs:
             echo "Applying $patch"
             patch -d virgl -p1 --fuzz=0 < "$patch"
           done
-          meson setup virgl/build virgl --prefix="$(cygpath -m "$PWD/renderer")" --libdir=lib --buildtype=debugoptimized -Dvenus=true -Dtests=false
+          meson setup virgl/build virgl --prefix="$(cygpath -m "$PWD/renderer")" --libdir=lib --buildtype=debugoptimized -Dvenus=true -Dvideo=true -Dtests=false
           ninja -C virgl/build -j "$(nproc)" install
           ls -l renderer/bin renderer/lib
       - name: Configure and build the x86-64 emulator
