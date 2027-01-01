@@ -1,0 +1,50 @@
+diff --git a/src/proxy/proxy_server.c b/src/proxy/proxy_server.c
+index f697e6e..0f5a0b5 100644
+--- a/src/proxy/proxy_server.c
++++ b/src/proxy/proxy_server.c
+@@ -93,6 +93,8 @@ struct server_context_worker {
+     * see server_worker_close_socket.
+     */
+    atomic_int socket_fd;
++   /* set before server_destroy_worker closes the socket */
++   atomic_bool stopping;
+ 
+    /* shared memory for timeline seqnos (mapped by proxy_context) */
+    void *shmem_ptr;
+@@ -120,6 +122,9 @@ struct server_thread_state {
+ /* global state for the retire_fence callback */
+ static struct server_thread_state *g_server_state;
+ 
++/* the worker that runs on this thread, if any */
++static _Thread_local struct server_context_worker *current_worker;
++
+ static bool
+ server_recv_all(int fd, void *data, size_t len)
+ {
+@@ -127,6 +132,9 @@ server_recv_all(int fd, void *data, size_t len)
+    while (len > 0) {
+       int got = recv((SOCKET)fd, p, (int)len, 0);
+       if (got <= 0) {
++         /* server_destroy_worker closes the socket to end this wait. */
++         if (current_worker && current_worker->stopping)
++            return false;
+          fprintf(stderr, "proxy server: recv(socket %d, %zu bytes) = %d, WSA error %d\n",
+                  fd, len, got, got < 0 ? WSAGetLastError() : 0);
+          return false;
+@@ -304,6 +312,8 @@ server_context_worker_thread(void *arg)
+    struct server_thread_state *state = g_server_state;
+    bool ctx_created = false;
+ 
++   current_worker = w;
++
+    while (true) {
+       struct render_context_op_header hdr;
+       if (!server_recv_all(w->socket_fd, &hdr, sizeof(hdr))) {
+@@ -554,6 +564,7 @@ static void
+ server_destroy_worker(struct server_context_worker *w)
+ {
+    /* Close our end; worker thread will exit when recv fails */
++   w->stopping = true;
+    server_worker_close_socket(w);
+    thrd_join(w->thread, NULL);
+    free(w);

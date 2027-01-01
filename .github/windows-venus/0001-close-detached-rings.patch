@@ -1,0 +1,76 @@
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index d7a5aa2..39e5d5d 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -431,12 +431,18 @@ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
+       if (ring->resource == res ||
+           !vkr_cs_decoder_check_stream(&ring->decoder, res) ||
+           !vkr_cs_encoder_check_stream(&ring->encoder, res)) {
+-         vkr_context_set_fatal(ctx);
+-
++         /* A guest that ends a program without vkDestroyRingMESA detaches the
++          * memory of its rings. Close the ring as if it had been destroyed.
++          * The context only becomes fatal if the guest names the ring again.
++          */
+          mtx_unlock(&ctx->ring_mutex);
+-         vkr_ring_stop(ring);
++         vkr_ring_close(ring);
+          mtx_lock(&ctx->ring_mutex);
+ 
++         /* A driver that is still running polls the status of its ring. */
++         if (ring->resource != res)
++            vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
++
+          vkr_ring_destroy(ring);
+       }
+    }
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index 39c402b..ab12027 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -271,7 +271,7 @@ vkr_ring_submit_cmd(struct vkr_ring *ring,
+ 
+    vkr_cs_decoder_set_buffer_stream(dec, buffer, size);
+ 
+-   while (vkr_cs_decoder_has_command(dec)) {
++   while (!ring->closing && vkr_cs_decoder_has_command(dec)) {
+       vn_dispatch_command(&ring->dispatch);
+       if (vkr_cs_decoder_get_fatal(dec)) {
+          vkr_log("ring_submit_cmd: vn_dispatch_command failed");
+@@ -475,6 +475,13 @@ vkr_ring_stop(struct vkr_ring *ring)
+    return true;
+ }
+ 
++bool
++vkr_ring_close(struct vkr_ring *ring)
++{
++   ring->closing = true;
++   return vkr_ring_stop(ring);
++}
++
+ void
+ vkr_ring_notify(struct vkr_ring *ring)
+ {
+diff --git a/src/venus/vkr_ring.h b/src/venus/vkr_ring.h
+index 89d8159..fc5bb62 100644
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -99,6 +99,7 @@ struct vkr_ring {
+    bool prio_valid;
+    int prio;
+    atomic_bool started;
++   atomic_bool closing;
+    atomic_bool pending_notify;
+    atomic_bool monitor;
+    uint64_t virtqueue_seqno;
+@@ -118,6 +119,10 @@ vkr_ring_start(struct vkr_ring *ring);
+ bool
+ vkr_ring_stop(struct vkr_ring *ring);
+ 
++/* Stop a ring whose memory goes away, without running what is left in it. */
++bool
++vkr_ring_close(struct vkr_ring *ring);
++
+ void
+ vkr_ring_notify(struct vkr_ring *ring);
+ 
