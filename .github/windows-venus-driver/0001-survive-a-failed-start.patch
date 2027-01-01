@@ -1,5 +1,25 @@
+diff --git a/kmd/yttrium/viogpu/viogpu3d/driver.cpp b/kmd/yttrium/viogpu/viogpu3d/driver.cpp
+index b6563bf..bec0add 100644
+--- a/kmd/yttrium/viogpu/viogpu3d/driver.cpp
++++ b/kmd/yttrium/viogpu/viogpu3d/driver.cpp
+@@ -195,6 +195,15 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+     {
+         DbgPrint(TRACE_LEVEL_ERROR, ("DxgkInitialize failed with Status: 0x%X\n", Status));
+     }
++#if VIOGPU_WDDM2
++    else
++    {
++        // Stay loaded while the device restarts, so that the memory for page
++        // tables can be kept.  A new driver version then needs a restart of
++        // Windows, which the installer asks for anyway.
++        pDriverObject->DriverUnload = NULL;
++    }
++#endif
+ 
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+     return Status;
 diff --git a/kmd/yttrium/viogpu/viogpu3d/viogpu_adapter.cpp b/kmd/yttrium/viogpu/viogpu3d/viogpu_adapter.cpp
-index 4131782..298a677 100644
+index 4131782..cadaaa2 100644
 --- a/kmd/yttrium/viogpu/viogpu3d/viogpu_adapter.cpp
 +++ b/kmd/yttrium/viogpu/viogpu3d/viogpu_adapter.cpp
 @@ -176,6 +176,7 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
@@ -10,21 +30,26 @@ index 4131782..298a677 100644
      RtlZeroMemory((void *)m_lastNotifiedFence, sizeof(m_lastNotifiedFence));
      RtlZeroMemory((void *)m_preemptSubmittedOutstanding, sizeof(m_preemptSubmittedOutstanding));
      RtlZeroMemory((void *)m_pendingPreemptionFence, sizeof(m_pendingPreemptionFence));
-@@ -268,8 +269,13 @@ BOOLEAN VioGpuAdapter::CheckHardware()
+@@ -268,8 +269,18 @@ BOOLEAN VioGpuAdapter::CheckHardware()
   * memory.  16 MB holds the 128 KB root table plus roughly a hundred leaf
   * tables, which is several GB of mapped address space - far more than this
   * needs, and small enough to still be contiguously allocatable at start.
 + *
-+ * A restart of the device unloads the driver, and a guest with 2 GB of memory
-+ * may have no free 16 MB block left by then.  Take a smaller block in that
-+ * case: VidMm evicts page tables when the segment is full.
++ * A guest with 2 GB of memory rarely has another free 16 MB block once programs
++ * run.  Keep the block when the device stops and use it again at the next start.
++ * The driver stays loaded for this, see DriverEntry.  If the first start already
++ * finds no such block, take a smaller one: VidMm evicts page tables when the
++ * segment is full.
   */
  #define VIOGPU_PAGE_TABLE_SEGMENT_SIZE (16 * 1024 * 1024)
 +#define VIOGPU_PAGE_TABLE_SEGMENT_MIN_SIZE (2 * 1024 * 1024)
++
++static PVOID g_pKeptPageTableSegment = NULL;
++static SIZE_T g_KeptPageTableSegmentSize = 0;
  
  NTSTATUS VioGpuAdapter::AllocatePageTableSegment(void)
  {
-@@ -288,23 +294,29 @@ NTSTATUS VioGpuAdapter::AllocatePageTableSegment(void)
+@@ -288,23 +299,39 @@ NTSTATUS VioGpuAdapter::AllocatePageTableSegment(void)
      High.QuadPart = MAXULONGLONG;
      Boundary.QuadPart = 0;
  
@@ -33,11 +58,19 @@ index 4131782..298a677 100644
 -                                                                 High,
 -                                                                 Boundary,
 -                                                                 MmCached);
--
--    if (m_pPageTableSegment == NULL)
-+    SIZE_T Size = VIOGPU_PAGE_TABLE_SEGMENT_SIZE;
-+    for (; Size >= VIOGPU_PAGE_TABLE_SEGMENT_MIN_SIZE; Size /= 2)
++    // PnP starts and stops the devices of a driver one at a time.
++    SIZE_T Size = g_KeptPageTableSegmentSize;
++    m_pPageTableSegment = g_pKeptPageTableSegment;
++    g_pKeptPageTableSegment = NULL;
++    g_KeptPageTableSegmentSize = 0;
+ 
+     if (m_pPageTableSegment == NULL)
      {
++        Size = VIOGPU_PAGE_TABLE_SEGMENT_SIZE;
++    }
++
++    for (; m_pPageTableSegment == NULL && Size >= VIOGPU_PAGE_TABLE_SEGMENT_MIN_SIZE; Size /= 2)
++    {
 +        m_pPageTableSegment =
 +            MmAllocateContiguousMemorySpecifyCache(Size, Low, High, Boundary, MmCached);
 +        if (m_pPageTableSegment != NULL)
@@ -64,7 +97,24 @@ index 4131782..298a677 100644
  
      /* Segment ids are one based and this segment follows the ones
       * QUERYSEGMENT already reports, so it can be named here rather than
-@@ -376,6 +388,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -329,7 +356,15 @@ void VioGpuAdapter::FreePageTableSegment(void)
+         return;
+     }
+ 
+-    MmFreeContiguousMemory(m_pPageTableSegment);
++    if (g_pKeptPageTableSegment == NULL)
++    {
++        g_pKeptPageTableSegment = m_pPageTableSegment;
++        g_KeptPageTableSegmentSize = m_PageTableSegmentSize;
++    }
++    else
++    {
++        MmFreeContiguousMemory(m_pPageTableSegment);
++    }
+     m_pPageTableSegment = NULL;
+     m_PageTableSegmentPA.QuadPart = 0;
+     m_PageTableSegmentSize = 0;
+@@ -376,6 +411,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
      if (!NT_SUCCESS(Status))
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("HWInit failed with status 0x%X\n", Status));
@@ -72,7 +122,7 @@ index 4131782..298a677 100644
          return Status;
      }
  
-@@ -389,6 +402,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -389,6 +425,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
      {
          DbgPrint(TRACE_LEVEL_ERROR,
                   ("AllocatePageTableSegment failed with status 0x%X\n", Status));
@@ -80,7 +130,7 @@ index 4131782..298a677 100644
          return Status;
      }
  #endif
-@@ -397,6 +411,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -397,6 +434,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
      if (!NT_SUCCESS(Status))
      {
          VIOGPU_LOG_ASSERTION1("RegisterHWInfo failed with status 0x%X\n", Status);
@@ -88,7 +138,7 @@ index 4131782..298a677 100644
          return Status;
      }
  
-@@ -405,6 +420,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -405,6 +443,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
      {
          DbgPrint(TRACE_LEVEL_FATAL, ("VioGpuaVidPN::Start failed with status 0x%X\n", Status));
          VioGpuDbgBreak();
@@ -96,7 +146,7 @@ index 4131782..298a677 100644
          return STATUS_UNSUCCESSFUL;
      }
  
-@@ -414,6 +430,19 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -414,6 +453,19 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
      return STATUS_SUCCESS;
  }
  
@@ -116,7 +166,7 @@ index 4131782..298a677 100644
  NTSTATUS VioGpuAdapter::StopDevice(VOID)
  {
      PAGED_CODE();
-@@ -2989,19 +3018,25 @@ void VioGpuAdapter::SynchronizeInterruptsForClose(void)
+@@ -2989,19 +3041,25 @@ void VioGpuAdapter::SynchronizeInterruptsForClose(void)
                                                                        &callbackRet);
          if (!NT_SUCCESS(status) || !callbackRet)
          {
@@ -149,7 +199,7 @@ index 4131782..298a677 100644
  }
  
  BOOLEAN VioGpuAdapter::AckFeature(UINT64 Feature)
-@@ -3405,8 +3440,10 @@ PAGED_CODE_SEG_END
+@@ -3405,8 +3463,10 @@ PAGED_CODE_SEG_END
  
  BOOLEAN VioGpuAdapter::InterruptRoutine(_In_ ULONG MessageNumber)
  {
@@ -160,7 +210,7 @@ index 4131782..298a677 100644
          return FALSE;
      }
  
-@@ -3523,6 +3560,7 @@ BOOLEAN VioGpuAdapter::InterruptRoutine(_In_ ULONG MessageNumber)
+@@ -3523,6 +3583,7 @@ BOOLEAN VioGpuAdapter::InterruptRoutine(_In_ ULONG MessageNumber)
          InterlockedOr((PLONG)&m_PendingWorks, intReason);
          m_DxgkInterface.DxgkCbQueueDpc(m_DxgkInterface.DeviceHandle);
      }
