@@ -1067,6 +1067,7 @@ static int whpx_store_xmm(CPUState *cpu, struct x86_decode *decode)
     CPUX86State *env = &X86_CPU(cpu)->env;
     unsigned int index = decode->modrm.reg | (decode->rex.r << 3);
     WHV_REGISTER_NAME name = WHvX64RegisterXmm0 + index;
+    MemTxResult result;
     WHV_REGISTER_VALUE value;
     HRESULT hr;
 
@@ -1091,13 +1092,20 @@ static int whpx_store_xmm(CPUState *cpu, struct x86_decode *decode)
         error_report("WHPX: cannot read XMM%u, hr=%08lx", index, hr);
         return -1;
     }
-    if (address_space_write(&address_space_memory, mem->Gpa,
-                            MEMTXATTRS_UNSPECIFIED, &value.Reg128,
-                            sizeof(value.Reg128)) != MEMTX_OK) {
-        error_report("WHPX: XMM memory store failed");
+    result = address_space_write(&address_space_memory, mem->Gpa,
+                                 MEMTXATTRS_UNSPECIFIED, &value.Reg128,
+                                 sizeof(value.Reg128));
+    trace_whpx_store_xmm(index, mem->Gpa, result);
+    /*
+     * Match the scalar MOV path in x86_emu.c. Writes to unassigned
+     * physical addresses are discarded. Do not mask access errors or
+     * a failed device transaction, including combined error flags.
+     */
+    if (result != MEMTX_OK && result != MEMTX_DECODE_ERROR) {
+        error_report("WHPX: XMM store at GPA 0x%" PRIx64 " failed (%u)",
+                     (uint64_t)mem->Gpa, (unsigned int)result);
         return -1;
     }
-    trace_whpx_store_xmm(index, mem->Gpa);
     env->eip += decode->len;
     return 0;
 }
