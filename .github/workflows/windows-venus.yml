@@ -53,7 +53,7 @@ jobs:
           cd renderer
           curl -fL --retry 3 -o runtime.zip https://github.com/rennerdo30/winq-emu-qemu/releases/download/v11.2.0-qorral.1/qorral-qemu-windows-x64.zip
           echo 'ea15134cc60e197911bb46e4a19394bdd999f6cbe34f52408805d49c38d5acab  runtime.zip' | sha256sum -c -
-          unzip -q runtime.zip libvirglrenderer-1.dll
+          unzip -q runtime.zip libvirglrenderer-1.dll libSPIRV-Tools-shared.dll
           headers=https://raw.githubusercontent.com/rennerdo30/winq-emu-virglrenderer/6d4cf5a9aa825b80248c6affac53775b0f1a5945/src
           curl -fL --retry 3 "$headers/virglrenderer.h" -o include/virglrenderer.h
           curl -fL --retry 3 "$headers/virgl-version.h.meson" | sed -e 's/@VIRGL_MAJOR_VERSION@/1/g' -e 's/@VIRGL_MINOR_VERSION@/3/g' -e 's/@VIRGL_MICRO_VERSION@/0/g' > include/virgl-version.h
@@ -76,6 +76,19 @@ jobs:
             --enable-virglrenderer --enable-sdl --enable-dbus-display -Ddebug=false
           grep -E '^#define[[:space:]]+CONFIG_VIRGL_WIN32_BLOB([[:space:]]+1)?[[:space:]]*$' config-host.h
           ninja -j "$(nproc)" qemu-system-x86_64.exe
+      - name: Save the emulator for local testing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-venus-x64
+          path: build/qemu-system-x86_64.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check Windows runtime and Venus support
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/renderer:$PATH"
+          cd build
+          ldd qemu-system-x86_64.exe
           ./qemu-system-x86_64.exe --version
           ./qemu-system-x86_64.exe -display help > backends.txt 2>&1
           grep -w dbus backends.txt
@@ -84,10 +97,3 @@ jobs:
           grep 'venus=' graphics.txt
           ./qemu-system-x86_64.exe -trace help > traces.txt 2>&1
           grep virtio_gpu_blob_shadow_copy traces.txt
-      - name: Save the emulator for local testing
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-venus-x64
-          path: build/qemu-system-x86_64.exe
-          if-no-files-found: error
-          retention-days: 7
