@@ -1,5 +1,17 @@
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index b2da189..6c1364e 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -590,6 +590,7 @@ vkr_context_ring_monitor_thread(void *arg)
+          list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head) {
+             if (ring->monitor)
+                vkr_ring_set_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
++            vkr_ring_wake_if_behind(ring);
+          }
+          mtx_unlock(&ctx->ring_mutex);
+ 
 diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
-index c8ca99d..8663ad3 100644
+index c8ca99d..2475742 100644
 --- a/src/venus/vkr_ring.c
 +++ b/src/venus/vkr_ring.c
 @@ -379,7 +379,16 @@ vkr_ring_thread(void *arg)
@@ -27,4 +39,38 @@ index c8ca99d..8663ad3 100644
 +         ring->pending_notify = false;
           vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
           mtx_unlock(&ring->mutex);
+ 
+@@ -508,6 +518,16 @@ vkr_ring_close(struct vkr_ring *ring)
+    return vkr_ring_stop(ring);
+ }
+ 
++void
++vkr_ring_wake_if_behind(struct vkr_ring *ring)
++{
++   const uint32_t status =
++      atomic_load_explicit(ring->control.status, memory_order_seq_cst);
++   const uint32_t head = atomic_load_explicit(ring->control.head, memory_order_relaxed);
++   if ((status & VK_RING_STATUS_IDLE_BIT_MESA) && head != vkr_ring_load_tail(ring))
++      vkr_ring_notify(ring);
++}
++
+ void
+ vkr_ring_notify(struct vkr_ring *ring)
+ {
+diff --git a/src/venus/vkr_ring.h b/src/venus/vkr_ring.h
+index 5d24dc9..5371e9d 100644
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -132,6 +132,12 @@ vkr_ring_lost_resource(struct vn_dispatch_context *dispatch, uint32_t res_id);
+ void
+ vkr_ring_notify(struct vkr_ring *ring);
+ 
++/* Wake an idle ring that still has commands. The driver may leave out a
++ * notification when the guest was paused, because its clock stops meanwhile.
++ */
++void
++vkr_ring_wake_if_behind(struct vkr_ring *ring);
++
+ bool
+ vkr_ring_write_extra(struct vkr_ring *ring, size_t offset, uint32_t val);
  
