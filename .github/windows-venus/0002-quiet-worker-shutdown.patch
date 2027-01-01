@@ -1,5 +1,5 @@
 diff --git a/src/proxy/proxy_server.c b/src/proxy/proxy_server.c
-index f697e6e..0f5a0b5 100644
+index f697e6e..d490189 100644
 --- a/src/proxy/proxy_server.c
 +++ b/src/proxy/proxy_server.c
 @@ -93,6 +93,8 @@ struct server_context_worker {
@@ -31,7 +31,31 @@ index f697e6e..0f5a0b5 100644
           fprintf(stderr, "proxy server: recv(socket %d, %zu bytes) = %d, WSA error %d\n",
                   fd, len, got, got < 0 ? WSAGetLastError() : 0);
           return false;
-@@ -304,6 +312,8 @@ server_context_worker_thread(void *arg)
+@@ -137,6 +145,23 @@ server_recv_all(int fd, void *data, size_t len)
+    return true;
+ }
+ 
++/* Waits for the next message of a context. The client closes its end after the
++ * last message, so the end of the stream is not an error here.
++ */
++static bool
++server_worker_recv_header(struct server_context_worker *w,
++                          struct render_context_op_header *hdr)
++{
++   const int got = recv((SOCKET)w->socket_fd, (char *)hdr, (int)sizeof(*hdr), 0);
++   if (got < 0 && !w->stopping)
++      fprintf(stderr, "proxy server: worker %u lost its socket, WSA error %d\n",
++              w->ctx_id, WSAGetLastError());
++   if (got <= 0)
++      return false;
++   return (size_t)got == sizeof(*hdr) ||
++          server_recv_all(w->socket_fd, (char *)hdr + got, sizeof(*hdr) - got);
++}
++
+ static bool
+ server_send_all(int fd, const void *data, size_t len)
+ {
+@@ -304,9 +329,11 @@ server_context_worker_thread(void *arg)
     struct server_thread_state *state = g_server_state;
     bool ctx_created = false;
  
@@ -39,8 +63,12 @@ index f697e6e..0f5a0b5 100644
 +
     while (true) {
        struct render_context_op_header hdr;
-       if (!server_recv_all(w->socket_fd, &hdr, sizeof(hdr))) {
-@@ -554,6 +564,7 @@ static void
+-      if (!server_recv_all(w->socket_fd, &hdr, sizeof(hdr))) {
++      if (!server_worker_recv_header(w, &hdr)) {
+          break;
+       }
+ 
+@@ -554,6 +581,7 @@ static void
  server_destroy_worker(struct server_context_worker *w)
  {
     /* Close our end; worker thread will exit when recv fails */

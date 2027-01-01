@@ -1,8 +1,32 @@
 diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
-index d7a5aa2..39e5d5d 100644
+index d7a5aa2..b2da189 100644
 --- a/src/venus/vkr_context.c
 +++ b/src/venus/vkr_context.c
-@@ -431,12 +431,18 @@ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
+@@ -223,10 +223,23 @@ vkr_context_remove_resource(struct vkr_context *ctx, uint32_t res_id)
+    if (likely(entry)) {
+       vkr_context_free_resource(entry);
+       _mesa_hash_table_remove(ctx->resource_table, entry);
++      ctx->detached_ids[ctx->detached_count++ % ARRAY_SIZE(ctx->detached_ids)] = res_id;
+    }
+    mtx_unlock(&ctx->resource_mutex);
+ }
+ 
++bool
++vkr_context_was_detached(struct vkr_context *ctx, uint32_t res_id)
++{
++   bool found = false;
++   mtx_lock(&ctx->resource_mutex);
++   const uint32_t count = MIN2(ctx->detached_count, ARRAY_SIZE(ctx->detached_ids));
++   for (uint32_t i = 0; i < count && !found; i++)
++      found = ctx->detached_ids[i] == res_id;
++   mtx_unlock(&ctx->resource_mutex);
++   return found;
++}
++
+ static bool
+ vkr_context_import_resource_internal(struct vkr_context *ctx,
+                                      uint32_t res_id,
+@@ -431,12 +444,18 @@ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
        if (ring->resource == res ||
            !vkr_cs_decoder_check_stream(&ring->decoder, res) ||
            !vkr_cs_encoder_check_stream(&ring->encoder, res)) {
@@ -24,11 +48,145 @@ index d7a5aa2..39e5d5d 100644
           vkr_ring_destroy(ring);
        }
     }
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index cab03de..fe59d72 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -98,6 +98,9 @@ struct vkr_context {
+ 
+    mtx_t resource_mutex;
+    struct hash_table *resource_table;
++   /* the most recently detached resources, protected by resource_mutex */
++   uint32_t detached_ids[256];
++   uint32_t detached_count;
+ 
+    bool cs_fatal_error;
+    struct vkr_cs_encoder encoder;
+@@ -269,6 +272,10 @@ vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
+ void
+ vkr_context_on_ring_fatal(struct vkr_context *ctx);
+ 
++/* Whether a missing resource existed until the guest detached it. */
++bool
++vkr_context_was_detached(struct vkr_context *ctx, uint32_t res_id);
++
+ bool
+ vkr_context_wait_ring_seqno(struct vkr_context *ctx,
+                             struct vkr_ring *ring,
+diff --git a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
+index ef3d16e..cb1577e 100644
+--- a/src/venus/vkr_cs.c
++++ b/src/venus/vkr_cs.c
+@@ -28,6 +28,7 @@ vkr_cs_encoder_set_stream_locked(struct vkr_cs_encoder *enc,
+       return;
+    }
+ 
++   enc->detached = false;
+    enc->stream.resource = res;
+    enc->stream.offset = offset;
+    enc->stream.size = size;
+@@ -40,6 +41,11 @@ vkr_cs_encoder_set_stream_locked(struct vkr_cs_encoder *enc,
+ void
+ vkr_cs_encoder_seek_stream_locked(struct vkr_cs_encoder *enc, size_t pos)
+ {
++   if (unlikely(!enc->stream.resource && enc->on_ring && enc->detached)) {
++      enc->lost_memory = true;
++      return;
++   }
++
+    if (unlikely(!enc->stream.resource || pos > enc->stream.size)) {
+       vkr_log("failed to seek the reply stream to %zu", pos);
+       vkr_cs_encoder_set_fatal(enc);
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index a74ce5e..76599df 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -30,6 +30,14 @@ struct vkr_cs_encoder {
+ 
+    uint8_t *cur;
+    const uint8_t *end;
++
++   /* A ring runs on its own thread. When a guest program ends, its memory can
++    * be detached before the ring has run its last commands. lost_memory tells
++    * the ring that a command needed such memory. The ring then stops.
++    */
++   bool on_ring;
++   bool detached;
++   bool lost_memory;
+ };
+ 
+ struct vkr_cs_decoder_saved_state {
+@@ -151,6 +159,7 @@ vkr_cs_encoder_check_stream(struct vkr_cs_encoder *enc, const struct vkr_resourc
+        * other purposes the next time being allocated out).
+        */
+       vkr_cs_encoder_set_stream_locked(enc, NULL, 0, 0);
++      enc->detached = true;
+    }
+    mtx_unlock(&enc->mutex);
+ 
+@@ -162,7 +171,10 @@ vkr_cs_encoder_acquire(struct vkr_cs_encoder *enc)
+ {
+    mtx_lock(&enc->mutex);
+    if (unlikely(!enc->stream.resource)) {
+-      vkr_cs_encoder_set_fatal(enc);
++      if (enc->on_ring && enc->detached)
++         enc->lost_memory = true;
++      else
++         vkr_cs_encoder_set_fatal(enc);
+       mtx_unlock(&enc->mutex);
+       return false;
+    }
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 3c9e9eb..dcba7d2 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -23,6 +23,7 @@
+ 
+ #include "vkr_device_memory_gen.h"
+ #include "vkr_physical_device.h"
++#include "vkr_ring.h"
+ #ifdef _WIN32
+ #include "vkr_win32_shim.h"
+ #endif
+@@ -726,6 +727,14 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
+    if (prev_of_res_info) {
+       /* translate VkImportMemoryResourceInfoMESA into import info in place */
++      const VkImportMemoryResourceInfoMESA *res_info =
++         vkr_pnext_get_next(prev_of_res_info);
++      if (!vkr_context_get_resource(ctx, res_info->resourceId) &&
++          vkr_ring_lost_resource(dispatch, res_info->resourceId)) {
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
++
+       if (!vkr_fix_import_info(ctx, physical_dev, alloc_info, prev_of_res_info,
+                                &blob_info)) {
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+@@ -884,6 +893,10 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    struct vkr_resource *res = vkr_context_get_resource(ctx, args->resourceId);
++   if (!res && vkr_ring_lost_resource(dispatch, args->resourceId)) {
++      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      return;
++   }
+    if (!res) {
+       vkr_log("failed to query resource props: invalid res_id %u", args->resourceId);
+       vkr_context_set_fatal(ctx);
 diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
-index 39c402b..ab12027 100644
+index 39c402b..c8ca99d 100644
 --- a/src/venus/vkr_ring.c
 +++ b/src/venus/vkr_ring.c
-@@ -271,7 +271,7 @@ vkr_ring_submit_cmd(struct vkr_ring *ring,
+@@ -141,6 +141,7 @@ vkr_ring_create(const struct vkr_ring_layout *layout,
+ 
+    if (vkr_cs_encoder_init(&ring->encoder, &ctx->cs_fatal_error))
+       goto err_cs_encoder_init;
++   ring->encoder.on_ring = true;
+ 
+    vkr_ring_init_dispatch(ring, ctx);
+ 
+@@ -271,7 +272,7 @@ vkr_ring_submit_cmd(struct vkr_ring *ring,
  
     vkr_cs_decoder_set_buffer_stream(dec, buffer, size);
  
@@ -37,10 +195,48 @@ index 39c402b..ab12027 100644
        vn_dispatch_command(&ring->dispatch);
        if (vkr_cs_decoder_get_fatal(dec)) {
           vkr_log("ring_submit_cmd: vn_dispatch_command failed");
-@@ -475,6 +475,13 @@ vkr_ring_stop(struct vkr_ring *ring)
+@@ -280,12 +281,27 @@ vkr_ring_submit_cmd(struct vkr_ring *ring,
+          return false;
+       }
+ 
++      /* The rest of the commands cannot be decoded reliably. A driver that is
++       * still running polls this status.
++       */
++      if (unlikely(ring->encoder.lost_memory)) {
++         vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
++         ring->closing = true;
++         break;
++      }
++
+       /* update the ring head intra-cs to optimize ring space */
+       const uint32_t cur_ring_head = ring_head + (dec->cur - buffer);
+       vkr_ring_store_head(ring, cur_ring_head);
+       vkr_context_on_ring_seqno_update(ring->dispatch.data, ring->id, cur_ring_head);
+    }
+ 
++   /* Skip what is left, so that nothing waits for commands that will not run. */
++   if (unlikely(ring->closing)) {
++      vkr_ring_store_head(ring, ring_head + size);
++      vkr_context_on_ring_seqno_update(ring->dispatch.data, ring->id, ring_head + size);
++   }
++
+    vkr_cs_decoder_reset(dec);
+    return true;
+ }
+@@ -475,6 +491,23 @@ vkr_ring_stop(struct vkr_ring *ring)
     return true;
  }
  
++bool
++vkr_ring_lost_resource(struct vn_dispatch_context *dispatch, uint32_t res_id)
++{
++   struct vkr_cs_encoder *enc = (struct vkr_cs_encoder *)dispatch->encoder;
++   if (!enc->on_ring || !vkr_context_was_detached(dispatch->data, res_id))
++      return false;
++   enc->lost_memory = true;
++   return true;
++}
++
 +bool
 +vkr_ring_close(struct vkr_ring *ring)
 +{
@@ -52,7 +248,7 @@ index 39c402b..ab12027 100644
  vkr_ring_notify(struct vkr_ring *ring)
  {
 diff --git a/src/venus/vkr_ring.h b/src/venus/vkr_ring.h
-index 89d8159..fc5bb62 100644
+index 89d8159..5d24dc9 100644
 --- a/src/venus/vkr_ring.h
 +++ b/src/venus/vkr_ring.h
 @@ -99,6 +99,7 @@ struct vkr_ring {
@@ -63,7 +259,7 @@ index 89d8159..fc5bb62 100644
     atomic_bool pending_notify;
     atomic_bool monitor;
     uint64_t virtqueue_seqno;
-@@ -118,6 +119,10 @@ vkr_ring_start(struct vkr_ring *ring);
+@@ -118,6 +119,16 @@ vkr_ring_start(struct vkr_ring *ring);
  bool
  vkr_ring_stop(struct vkr_ring *ring);
  
@@ -71,6 +267,56 @@ index 89d8159..fc5bb62 100644
 +bool
 +vkr_ring_close(struct vkr_ring *ring);
 +
++/* Returns true if a command on a ring names memory that the guest has already
++ * detached. The ring stops after that command.
++ */
++bool
++vkr_ring_lost_resource(struct vn_dispatch_context *dispatch, uint32_t res_id);
++
  void
  vkr_ring_notify(struct vkr_ring *ring);
+ 
+diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+index 98a857a..46a05e4 100644
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -18,6 +18,8 @@ vkr_dispatch_vkSetReplyCommandStreamMESA(
+ {
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_resource *res = vkr_context_get_resource(ctx, args->pStream->resourceId);
++   if (!res && vkr_ring_lost_resource(dispatch, args->pStream->resourceId))
++      return;
+    if (!res || !vkr_resource_is_mapped(res)) {
+       vkr_log("failed to set reply stream: invalid res_id %u", args->pStream->resourceId);
+       vkr_context_set_fatal(ctx);
+@@ -67,12 +69,16 @@ vkr_dispatch_vkExecuteCommandStreamsMESA(
+ 
+       if (args->pReplyPositions)
+          vkr_cs_encoder_seek_stream(enc, args->pReplyPositions[i]);
++      if (enc->lost_memory)
++         break;
+ 
+       if (!stream->size)
+          continue;
+ 
+       if (unlikely(!vkr_cs_decoder_set_resource_stream(dec, ctx, stream->resourceId,
+                                                        stream->offset, stream->size))) {
++         if (vkr_ring_lost_resource(dispatch, stream->resourceId))
++            break;
+          vkr_log("failed to execute command streams: invalid stream %u res_id %u", i,
+                  stream->resourceId);
+          vkr_context_set_fatal(ctx);
+@@ -81,11 +87,11 @@ vkr_dispatch_vkExecuteCommandStreamsMESA(
+ 
+       while (vkr_cs_decoder_has_command(dec)) {
+          vn_dispatch_command(dispatch);
+-         if (vkr_context_get_fatal(ctx))
++         if (vkr_context_get_fatal(ctx) || enc->lost_memory)
+             break;
+       }
+ 
+-      if (vkr_context_get_fatal(ctx))
++      if (vkr_context_get_fatal(ctx) || enc->lost_memory)
+          break;
+    }
  
