@@ -1055,10 +1055,8 @@ void whpx_get_registers(CPUState *cpu, WHPXStateLevel level)
 }
 
 /*
- * MOVAPS and MOVAPD have identical memory-store semantics. The fast
- * register sync omits XMM state, so read just the live source register.
- * WHPX has already translated the address. An aligned 16-byte store
- * cannot straddle a page.
+ * The fast sync omits XMM state. Read the live source register and
+ * use the physical address supplied by WHPX for a single-page store.
  */
 static int whpx_store_xmm(CPUState *cpu, struct x86_decode *decode)
 {
@@ -1067,8 +1065,10 @@ static int whpx_store_xmm(CPUState *cpu, struct x86_decode *decode)
     CPUX86State *env = &X86_CPU(cpu)->env;
     unsigned int index = decode->modrm.reg | (decode->rex.r << 3);
     WHV_REGISTER_NAME name = WHvX64RegisterXmm0 + index;
+    bool aligned = decode->cmd == X86_DECODE_CMD_MOVAP_STORE;
     MemTxResult result;
     WHV_REGISTER_VALUE value;
+    unsigned int size = sizeof(value.Reg128);
     HRESULT hr;
 
     if (exit->ExitReason != WHvRunVpExitReasonMemoryAccess ||
@@ -1076,14 +1076,34 @@ static int whpx_store_xmm(CPUState *cpu, struct x86_decode *decode)
         decode->modrm.mod == 3) {
         return -1;
     }
-    if (decode->lock || decode->rep) {
+    if (decode->lock || (aligned && decode->rep)) {
         x86_emul_raise_exception(env, EXCP06_ILLOP, 0);
         env->has_error_code = false;
         return 0;
     }
-    if (mem->Gpa & 15) {
-        x86_emul_raise_exception(env, EXCP0D_GPF, 0);
-        return 0;
+    if (aligned) {
+        if (mem->Gpa & 15) {
+            x86_emul_raise_exception(env, EXCP0D_GPF, 0);
+            return 0;
+        }
+    } else {
+        struct x86_decode_op dst = { 0 };
+
+        /* F3 and F2 select MOVSS and MOVSD instead of MOVUPS. */
+        if (decode->rep) {
+            size = decode->rep == PREFIX_REP ? 4 : 8;
+        }
+        /*
+         * The exit can refer to either page of a split access. Check
+         * the start before writing anything. A second page need not
+         * be physically adjacent or even writable.
+         */
+        calc_modrm_operand(env, decode, &dst);
+        if ((dst.addr & 0xfff) > 0x1000 - size ||
+            ((dst.addr ^ mem->Gpa) & 0xfff)) {
+            error_report("WHPX: cannot use a single GPA for XMM store");
+            return -1;
+        }
     }
 
     hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
@@ -1093,9 +1113,9 @@ static int whpx_store_xmm(CPUState *cpu, struct x86_decode *decode)
         return -1;
     }
     result = address_space_write(&address_space_memory, mem->Gpa,
-                                 MEMTXATTRS_UNSPECIFIED, &value.Reg128,
-                                 sizeof(value.Reg128));
-    trace_whpx_store_xmm(index, mem->Gpa, result);
+                                 MEMTXATTRS_UNSPECIFIED, &value.Reg128, size);
+    trace_whpx_store_xmm(index, mem->Gpa, result, aligned ? 0x29 : 0x11,
+                         size);
     /*
      * Match the scalar MOV path in x86_emu.c. Writes to unassigned
      * physical addresses are discarded. Do not mask access errors or
@@ -1119,7 +1139,8 @@ static int emulate_instruction(CPUState *cpu, const uint8_t *insn_bytes, size_t 
 
     whpx_get_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
     decode_instruction_stream(env, &decode, &stream);
-    if (decode.cmd == X86_DECODE_CMD_MOVAP_STORE) {
+    if (decode.cmd == X86_DECODE_CMD_MOVAP_STORE ||
+        decode.cmd == X86_DECODE_CMD_MOVUP_STORE) {
         if (whpx_store_xmm(cpu, &decode) < 0) {
             return -1;
         }
