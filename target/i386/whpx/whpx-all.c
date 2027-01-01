@@ -1054,6 +1054,54 @@ void whpx_get_registers(CPUState *cpu, WHPXStateLevel level)
     x86_update_hflags(env);
 }
 
+/*
+ * MOVAPS and MOVAPD have identical memory-store semantics. The fast
+ * register sync omits XMM state, so read just the live source register.
+ * WHPX has already translated the address. An aligned 16-byte store
+ * cannot straddle a page.
+ */
+static int whpx_store_xmm(CPUState *cpu, struct x86_decode *decode)
+{
+    WHV_RUN_VP_EXIT_CONTEXT *exit = &cpu->accel->exit_ctx;
+    WHV_MEMORY_ACCESS_CONTEXT *mem = &exit->MemoryAccess;
+    CPUX86State *env = &X86_CPU(cpu)->env;
+    unsigned int index = decode->modrm.reg | (decode->rex.r << 3);
+    WHV_REGISTER_NAME name = WHvX64RegisterXmm0 + index;
+    WHV_REGISTER_VALUE value;
+    HRESULT hr;
+
+    if (exit->ExitReason != WHvRunVpExitReasonMemoryAccess ||
+        mem->AccessInfo.AccessType != WHvMemoryAccessWrite ||
+        decode->modrm.mod == 3) {
+        return -1;
+    }
+    if (decode->lock || decode->rep) {
+        x86_emul_raise_exception(env, EXCP06_ILLOP, 0);
+        env->has_error_code = false;
+        return 0;
+    }
+    if (mem->Gpa & 15) {
+        x86_emul_raise_exception(env, EXCP0D_GPF, 0);
+        return 0;
+    }
+
+    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
+        whpx_global.partition, cpu->cpu_index, &name, 1, &value);
+    if (FAILED(hr)) {
+        error_report("WHPX: cannot read XMM%u, hr=%08lx", index, hr);
+        return -1;
+    }
+    if (address_space_write(&address_space_memory, mem->Gpa,
+                            MEMTXATTRS_UNSPECIFIED, &value.Reg128,
+                            sizeof(value.Reg128)) != MEMTX_OK) {
+        error_report("WHPX: XMM memory store failed");
+        return -1;
+    }
+    trace_whpx_store_xmm(index, mem->Gpa);
+    env->eip += decode->len;
+    return 0;
+}
+
 static int emulate_instruction(CPUState *cpu, const uint8_t *insn_bytes, size_t insn_len)
 {
     X86CPU *x86_cpu = X86_CPU(cpu);
@@ -1063,7 +1111,13 @@ static int emulate_instruction(CPUState *cpu, const uint8_t *insn_bytes, size_t 
 
     whpx_get_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
     decode_instruction_stream(env, &decode, &stream);
-    exec_instruction(env, &decode);
+    if (decode.cmd == X86_DECODE_CMD_MOVAP_STORE) {
+        if (whpx_store_xmm(cpu, &decode) < 0) {
+            return -1;
+        }
+    } else {
+        exec_instruction(env, &decode);
+    }
     whpx_set_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
 
     return 0;

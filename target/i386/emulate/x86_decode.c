@@ -1232,6 +1232,8 @@ struct decode_tbl _2op_inst[] = {
      decode_modrm_rm, NULL, NULL, NULL},
     {0x23, X86_DECODE_CMD_MOV_TO_DR, 0, true, decode_modrm_reg,
      decode_modrm_rm, NULL, NULL, NULL},
+    {0x29, X86_DECODE_CMD_MOVAP_STORE, 16, true,
+     NULL, NULL, NULL, NULL, NULL},
     {0x30, X86_DECODE_CMD_WRMSR, 0, false,
      NULL, NULL, NULL, NULL, NULL},
     {0x31, X86_DECODE_CMD_RDTSC, 0, false,
@@ -2165,7 +2167,7 @@ const char *decode_cmd_to_string(enum x86_decode_cmd cmd)
         "FNSTSW", "FNSETPM", "FSAVE", "FRSTOR", "FXSAVE", "FXRSTOR", "FDIV",
         "FMUL", "FSUB", "FADD", "EMMS", "MFENCE", "SFENCE", "LFENCE",
         "PREFETCH", "FST", "FABS", "FUCOM", "FUCOMI", "FLDCW",
-        "FXCH", "FCHS", "FCMOV", "FRNDINT", "FXAM", "LAST"};
+        "FXCH", "FCHS", "FCMOV", "FRNDINT", "FXAM", "MOVAP_STORE", "LAST"};
     return cmds[cmd];
 }
 
