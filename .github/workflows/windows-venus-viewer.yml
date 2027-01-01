@@ -1,0 +1,35 @@
+name: Windows Venus display probe
+on:
+  push:
+    branches: [windows-venus]
+    paths: ['.github/workflows/windows-venus-viewer.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  viewer:
+    if: github.repository == 'ProtagNeptune/qemu'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Fetch the independent Qorral test client
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rennerdo30/qorral
+          ref: 1c49825fa7c4861b5c13d12059f85437adb61ebf
+          persist-credentials: false
+      - name: Build the headless Vulkan display example
+        run: cargo build --locked --release -p qorral-gpu --example zerocopy
+      - name: Collect the test executable and upstream license
+        run: |
+          New-Item -ItemType Directory -Path probe | Out-Null
+          Copy-Item -LiteralPath LICENSE,target/release/examples/zerocopy.exe -Destination probe
+      - name: Save display probe for local testing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-venus-viewer-x64
+          path: probe/
+          if-no-files-found: error
+          retention-days: 7
