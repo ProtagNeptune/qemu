@@ -308,15 +308,30 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
 
     if (!QEMU_IS_ALIGNED(size, page_size) ||
         !QEMU_IS_ALIGNED(gva, page_size)) {
-        /* Not page aligned, so we can not map as RAM */
-        add = false;
+        /*
+         * Not page aligned, so we can not map it as RAM, and it was never
+         * mapped, so there is nothing to unmap either. Guest accesses then
+         * exit to QEMU and are emulated. The size of such a region can come
+         * from the guest (a virtio-gpu blob mapping), so this must not be
+         * fatal.
+         */
+        static unsigned warned;
+        if (add && warned < 16) {
+            warned++;
+            warn_report("WHPX: not mapping unaligned GPA range 0x%" PRIx64
+                        " size 0x%" PRIx64 " (%s); accesses are emulated",
+                        gva, size, memory_region_name(area));
+        }
+        return;
     }
 
     if (!add) {
         hr = whp_dispatch.WHvUnmapGpaRange(whpx->partition,
                 gva, size);
         if (FAILED(hr)) {
-            error_report("WHPX: failed to unmap GPA range");
+            error_report("WHPX: failed to unmap GPA range 0x%" PRIx64
+                         " size 0x%" PRIx64 " (%s): hr=%08lx",
+                         gva, size, memory_region_name(area), hr);
             abort();
         }
         return;
@@ -329,7 +344,9 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
     hr = whp_dispatch.WHvMapGpaRange(whpx->partition,
          mem, gva, size, flags);
     if (FAILED(hr)) {
-        error_report("WHPX: failed to map GPA range");
+        error_report("WHPX: failed to map GPA range 0x%" PRIx64
+                     " size 0x%" PRIx64 " (%s) from %p: hr=%08lx",
+                     gva, size, memory_region_name(area), mem, hr);
         abort();
     }
 }
