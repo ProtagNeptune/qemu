@@ -23,6 +23,7 @@
 #include <vulkan/vulkan.h>
 
 struct VkRead {
+    uint64_t generation;
     VkDeviceMemory mem;   /* the imported guest blob */
     VkBuffer src;         /* aliases it */
     VkDeviceMemory staging_mem;
@@ -32,7 +33,8 @@ struct VkRead {
 };
 
 static struct {
-    bool tried, ok, logged_import;
+    bool tried, ok, logged_import, device_lost;
+    uint64_t generation;
     uint8_t device_uuid[VK_UUID_SIZE];
     HMODULE lib;
     VkInstance instance;
@@ -48,16 +50,20 @@ static struct {
 #define F(n) PFN_##n n
     F(vkGetInstanceProcAddr);
     F(vkCreateInstance);
+    F(vkDestroyInstance);
     F(vkEnumeratePhysicalDevices);
     F(vkGetPhysicalDeviceProperties2);
     F(vkGetPhysicalDeviceMemoryProperties);
     F(vkGetPhysicalDeviceQueueFamilyProperties);
     F(vkCreateDevice);
+    F(vkDestroyDevice);
     F(vkGetDeviceProcAddr);
     F(vkGetDeviceQueue);
     F(vkCreateCommandPool);
+    F(vkDestroyCommandPool);
     F(vkAllocateCommandBuffers);
     F(vkCreateFence);
+    F(vkDestroyFence);
     F(vkAllocateMemory);
     F(vkFreeMemory);
     F(vkCreateBuffer);
@@ -102,15 +108,17 @@ static bool vkread_init(const uint8_t *device_uuid)
     vk.tried = true;
     memcpy(vk.device_uuid, device_uuid, VK_UUID_SIZE);
 
-    vk.lib = LoadLibraryA("vulkan-1.dll");
     if (!vk.lib) {
-        error_report("virtio-gpu: no Vulkan loader for blob readback");
-        return false;
-    }
-    vk.vkGetInstanceProcAddr =
-        (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vk.lib, "vkGetInstanceProcAddr");
-    if (!vk.vkGetInstanceProcAddr) {
-        return false;
+        vk.lib = LoadLibraryA("vulkan-1.dll");
+        if (!vk.lib) {
+            error_report("virtio-gpu: no Vulkan loader for blob readback");
+            return false;
+        }
+        vk.vkGetInstanceProcAddr =
+            (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vk.lib, "vkGetInstanceProcAddr");
+        if (!vk.vkGetInstanceProcAddr) {
+            return false;
+        }
     }
     LOAD_I(vkCreateInstance);
     if (!vk.vkCreateInstance) {
@@ -129,6 +137,7 @@ static bool vkread_init(const uint8_t *device_uuid)
         error_report("virtio-gpu: vkCreateInstance failed (blob readback)");
         return false;
     }
+    LOAD_I(vkDestroyInstance);
     LOAD_I(vkEnumeratePhysicalDevices);
     LOAD_I(vkGetPhysicalDeviceProperties2);
     LOAD_I(vkGetPhysicalDeviceMemoryProperties);
@@ -207,14 +216,21 @@ static bool vkread_init(const uint8_t *device_uuid)
         .enabledExtensionCount = ARRAY_SIZE(exts),
         .ppEnabledExtensionNames = exts,
     };
-    if (vk.vkCreateDevice(vk.pdev, &dci, NULL, &vk.dev) != VK_SUCCESS) {
-        error_report("virtio-gpu: vkCreateDevice failed (blob readback)");
+    VkResult dev_res = vk.vkCreateDevice(vk.pdev, &dci, NULL, &vk.dev);
+    if (dev_res != VK_SUCCESS) {
+        error_report("virtio-gpu: vkCreateDevice failed (blob readback, %d)", dev_res);
+        if (dev_res == VK_ERROR_DEVICE_LOST) {
+            vk.device_lost = true;
+        }
         return false;
     }
+    LOAD_D(vkDestroyDevice);
     LOAD_D(vkGetDeviceQueue);
     LOAD_D(vkCreateCommandPool);
+    LOAD_D(vkDestroyCommandPool);
     LOAD_D(vkAllocateCommandBuffers);
     LOAD_D(vkCreateFence);
+    LOAD_D(vkDestroyFence);
     LOAD_D(vkAllocateMemory);
     LOAD_D(vkFreeMemory);
     LOAD_D(vkCreateBuffer);
@@ -268,9 +284,49 @@ static int find_type(uint32_t bits, VkMemoryPropertyFlags want)
     return -1;
 }
 
+bool vkread_device_lost(void)
+{
+    return vk.device_lost;
+}
+
+void vkread_reset(void)
+{
+    vk.generation++;
+    vk.pending = NULL;
+    vk.retire_pending = false;
+    if (vk.dev) {
+        if (vk.fence && vk.vkDestroyFence) {
+            vk.vkDestroyFence(vk.dev, vk.fence, NULL);
+        }
+        if (vk.pool && vk.vkDestroyCommandPool) {
+            vk.vkDestroyCommandPool(vk.dev, vk.pool, NULL);
+        }
+        if (vk.vkDestroyDevice) {
+            vk.vkDestroyDevice(vk.dev, NULL);
+        }
+    }
+    if (vk.instance && vk.vkDestroyInstance) {
+        vk.vkDestroyInstance(vk.instance, NULL);
+    }
+    vk.fence = VK_NULL_HANDLE;
+    vk.pool = VK_NULL_HANDLE;
+    vk.cmd = VK_NULL_HANDLE;
+    vk.queue = VK_NULL_HANDLE;
+    vk.dev = VK_NULL_HANDLE;
+    vk.pdev = VK_NULL_HANDLE;
+    vk.instance = VK_NULL_HANDLE;
+    vk.tried = false;
+    vk.ok = false;
+    vk.device_lost = false;
+}
+
 void vkread_free(VkRead *r)
 {
     if (!r) {
+        return;
+    }
+    if (r->generation != vk.generation) {
+        g_free(r);
         return;
     }
     if (vk.pending == r) {
@@ -323,6 +379,7 @@ VkRead *vkread_import(const struct virgl_renderer_win32_export *e,
         return NULL;
     }
     r = g_new0(VkRead, 1);
+    r->generation = vk.generation;
     r->offset = offset;
     r->size = size;
 
@@ -342,6 +399,9 @@ VkRead *vkread_import(const struct virgl_renderer_win32_export *e,
     CloseHandle(e->handle);
     if (res != VK_SUCCESS) {
         error_report("virtio-gpu: blob import failed (%d)", res);
+        if (res == VK_ERROR_DEVICE_LOST) {
+            vk.device_lost = true;
+        }
         goto fail;
     }
 
@@ -397,11 +457,19 @@ VkRead *vkread_import(const struct virgl_renderer_win32_export *e,
         .allocationSize = req.size,
         .memoryTypeIndex = type,
     };
-    if (vk.vkAllocateMemory(vk.dev, &sai, NULL, &r->staging_mem) != VK_SUCCESS ||
-        vk.vkBindBufferMemory(vk.dev, r->staging, r->staging_mem, 0) != VK_SUCCESS ||
-        vk.vkMapMemory(vk.dev, r->staging_mem, 0, VK_WHOLE_SIZE, 0,
-                       &r->staging_map) != VK_SUCCESS) {
-        error_report("virtio-gpu: blob readback: staging memory failed");
+    VkResult sres = vk.vkAllocateMemory(vk.dev, &sai, NULL, &r->staging_mem);
+    if (sres == VK_SUCCESS) {
+        sres = vk.vkBindBufferMemory(vk.dev, r->staging, r->staging_mem, 0);
+    }
+    if (sres == VK_SUCCESS) {
+        sres = vk.vkMapMemory(vk.dev, r->staging_mem, 0, VK_WHOLE_SIZE, 0,
+                              &r->staging_map);
+    }
+    if (sres != VK_SUCCESS) {
+        error_report("virtio-gpu: blob readback: staging memory failed (%d)", sres);
+        if (sres == VK_ERROR_DEVICE_LOST) {
+            vk.device_lost = true;
+        }
         goto fail;
     }
     if (!vk.logged_import) {
@@ -430,12 +498,27 @@ bool vkread_copy(VkRead *r, void *dst)
         .commandBufferCount = 1,
         .pCommandBuffers = &vk.cmd,
     };
+    VkResult res;
+
+    if (!vk.ok || vk.device_lost || r->generation != vk.generation) {
+        return false;
+    }
 
     /* A timed out submission still owns its buffers until its fence signals. */
     if (vk.pending) {
         VkRead *prev = vk.pending;
 
-        if (vk.vkWaitForFences(vk.dev, 1, &vk.fence, VK_TRUE, 0) != VK_SUCCESS) {
+        res = vk.vkWaitForFences(vk.dev, 1, &vk.fence, VK_TRUE, 0);
+        if (res == VK_ERROR_DEVICE_LOST) {
+            vk.pending = NULL;
+            vk.device_lost = true;
+            if (vk.retire_pending) {
+                vk.retire_pending = false;
+                vkread_free(prev);
+            }
+            return false;
+        }
+        if (res != VK_SUCCESS) {
             return false;
         }
         vk.pending = NULL;
@@ -444,20 +527,38 @@ bool vkread_copy(VkRead *r, void *dst)
             vkread_free(prev);
         }
     }
-    if (vk.vkResetCommandBuffer(vk.cmd, 0) != VK_SUCCESS ||
-        vk.vkBeginCommandBuffer(vk.cmd, &cbi) != VK_SUCCESS) {
+    res = vk.vkResetCommandBuffer(vk.cmd, 0);
+    if (res == VK_SUCCESS) {
+        res = vk.vkBeginCommandBuffer(vk.cmd, &cbi);
+    }
+    if (res != VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) {
+            vk.device_lost = true;
+        }
         return false;
     }
     vk.vkCmdCopyBuffer(vk.cmd, r->src, r->staging, 1, &region);
-    if (vk.vkEndCommandBuffer(vk.cmd) != VK_SUCCESS ||
-        vk.vkResetFences(vk.dev, 1, &vk.fence) != VK_SUCCESS ||
-        vk.vkQueueSubmit(vk.queue, 1, &si, vk.fence) != VK_SUCCESS) {
+    res = vk.vkEndCommandBuffer(vk.cmd);
+    if (res == VK_SUCCESS) {
+        res = vk.vkResetFences(vk.dev, 1, &vk.fence);
+    }
+    if (res == VK_SUCCESS) {
+        res = vk.vkQueueSubmit(vk.queue, 1, &si, vk.fence);
+    }
+    if (res != VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) {
+            vk.device_lost = true;
+        }
         return false;
     }
     /* Do not reuse the command buffer while the copy is pending. */
-    if (vk.vkWaitForFences(vk.dev, 1, &vk.fence, VK_TRUE,
-                           100 * 1000 * 1000) != VK_SUCCESS) {
-        vk.pending = r;
+    res = vk.vkWaitForFences(vk.dev, 1, &vk.fence, VK_TRUE, 100 * 1000 * 1000);
+    if (res != VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) {
+            vk.device_lost = true;
+        } else {
+            vk.pending = r;
+        }
         return false;
     }
     memcpy(dst, r->staging_map, r->size);

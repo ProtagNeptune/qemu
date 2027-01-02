@@ -112,12 +112,30 @@ typedef struct VirglVkReadEntry {
 static VirglVkReadEntry virgl_vkread_cache[8];
 static uint64_t virgl_vkread_clock;
 
+static void virgl_vkread_reset_all(void)
+{
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(virgl_vkread_cache); i++) {
+        VirglVkReadEntry *e = &virgl_vkread_cache[i];
+
+        if (e->vk) {
+            vkread_free(e->vk);
+            e->vk = NULL;
+        }
+    }
+    vkread_reset();
+}
+
 static VkRead *virgl_vkread_get(uint32_t resource_id, uint32_t offset, size_t len)
 {
     VirglVkReadEntry *e, *slot = &virgl_vkread_cache[0];
     struct virgl_renderer_win32_export ex;
     int i;
 
+    if (vkread_device_lost()) {
+        virgl_vkread_reset_all();
+    }
     for (i = 0; i < ARRAY_SIZE(virgl_vkread_cache); i++) {
         e = &virgl_vkread_cache[i];
         if (e->vk && e->resource_id == resource_id && e->offset == offset &&
@@ -137,6 +155,13 @@ static VkRead *virgl_vkread_get(uint32_t resource_id, uint32_t offset, size_t le
         vkread_free(slot->vk);
     }
     slot->vk = vkread_import(&ex, offset, len);
+    if (!slot->vk && vkread_device_lost()) {
+        virgl_vkread_reset_all();
+        slot = &virgl_vkread_cache[0];
+        if (!virgl_renderer_resource_export_win32(resource_id, &ex)) {
+            slot->vk = vkread_import(&ex, offset, len);
+        }
+    }
     slot->resource_id = resource_id;
     slot->offset = offset;
     slot->len = len;
@@ -196,7 +221,15 @@ static bool virgl_blob_shadow_copy(VirtIOGPU *g, VirglBlobShadow *s)
 
     VkRead *vk = virgl_vkread_get(s->resource_id, s->offset, s->len);
 
-    return vk && vkread_copy(vk, s->buf);
+    if (vk && vkread_copy(vk, s->buf)) {
+        return true;
+    }
+    if (vkread_device_lost()) {
+        virgl_vkread_reset_all();
+        vk = virgl_vkread_get(s->resource_id, s->offset, s->len);
+        return vk && vkread_copy(vk, s->buf);
+    }
+    return false;
 }
 
 static void virgl_blob_free_pixels(pixman_image_t *image, void *data)

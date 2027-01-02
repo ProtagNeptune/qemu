@@ -24,4 +24,13 @@ bool vkread_copy(VkRead *r, void *dst);
 
 void vkread_free(VkRead *r);
 
+/* True when the host Vulkan device reported VK_ERROR_DEVICE_LOST. */
+bool vkread_device_lost(void);
+
+/*
+ * Tears down the host Vulkan device so the next vkread_import() creates a
+ * fresh one. Callers must free all live VkRead handles first.
+ */
+void vkread_reset(void);
+
 #endif
