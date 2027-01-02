@@ -1,0 +1,387 @@
+diff --git a/src/venus/vkr_allocator.c b/src/venus/vkr_allocator.c
+index 6574b47..f8953e7 100644
+--- a/src/venus/vkr_allocator.c
++++ b/src/venus/vkr_allocator.c
+@@ -74,10 +74,14 @@ struct vkr_dev_proc_table {
+    PFN_vkUnmapMemory UnmapMemory;
+ };
+ 
+-struct vkr_opaque_fd_mem_info {
+-   struct vkr_dev_proc_table *vk;
++struct vkr_allocator_device {
++   VkDevice handle;
++   struct vkr_dev_proc_table vk;
++   uint32_t refcount;
++};
+ 
+-   VkDevice device;
++struct vkr_opaque_fd_mem_info {
++   struct vkr_allocator_device *dev;
+    VkDeviceMemory device_memory;
+    /* the dedicated image the memory was imported with, or VK_NULL_HANDLE */
+    VkImage image;
+@@ -91,9 +95,9 @@ static struct vkr_allocator {
+    struct vkr_inst_proc_table proc_table;
+    VkInstance instance;
+ 
+-   struct vkr_dev_proc_table proc_tables[VKR_ALLOCATOR_MAX_DEVICE_COUNT];
+    VkPhysicalDevice physical_devices[VKR_ALLOCATOR_MAX_DEVICE_COUNT];
+-   VkDevice devices[VKR_ALLOCATOR_MAX_DEVICE_COUNT];
++   struct vkr_allocator_device *devices[VKR_ALLOCATOR_MAX_DEVICE_COUNT];
++   bool device_unsupported[VKR_ALLOCATOR_MAX_DEVICE_COUNT];
+    uint8_t device_uuids[VKR_ALLOCATOR_MAX_DEVICE_COUNT][VK_UUID_SIZE];
+    uint32_t device_count;
+ 
+@@ -103,14 +107,109 @@ static struct vkr_allocator {
+ 
+ static bool vkr_allocator_initialized;
+ 
++static void
++vkr_allocator_dev_proc_table_init(VkDevice dev_handle,
++                                  PFN_vkGetDeviceProcAddr get_proc_addr,
++                                  struct vkr_dev_proc_table *vk);
++
++static void
++vkr_allocator_device_ref(struct vkr_allocator_device *dev)
++{
++   dev->refcount++;
++}
++
++static void
++vkr_allocator_device_unref(struct vkr_allocator_device *dev)
++{
++   if (!dev)
++      return;
++   if (--dev->refcount == 0) {
++      dev->vk.DestroyDevice(dev->handle, NULL);
++      free(dev);
++   }
++}
++
++static struct vkr_allocator_device *
++vkr_allocator_create_device(VkPhysicalDevice physical_dev_handle, VkResult *out_res)
++{
++#ifdef _WIN32
++   static const char *required_extensions[] = {
++      "VK_KHR_external_memory_win32",
++   };
++#else
++   static const char *required_extensions[] = {
++      "VK_KHR_external_memory_fd",
++   };
++#endif
++   struct vkr_inst_proc_table *vk = &vkr_allocator.proc_table;
++   float priority = 1.0f;
++   VkDeviceQueueCreateInfo queue_info = {
++      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
++      /* Use any queue since we dont really need it.
++       * We are guaranteed at least one by the spec */
++      .queueFamilyIndex = 0,
++      .queueCount = 1,
++      .pQueuePriorities = &priority,
++   };
++   VkDeviceCreateInfo dev_info = {
++      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
++      .queueCreateInfoCount = 1,
++      .pQueueCreateInfos = &queue_info,
++      .enabledExtensionCount = ARRAY_SIZE(required_extensions),
++      .ppEnabledExtensionNames = required_extensions,
++   };
++   VkDevice handle = VK_NULL_HANDLE;
++   VkResult res = vk->CreateDevice(physical_dev_handle, &dev_info, NULL, &handle);
++   if (out_res)
++      *out_res = res;
++   if (res != VK_SUCCESS)
++      return NULL;
++
++   struct vkr_allocator_device *dev = calloc(1, sizeof(*dev));
++   if (!dev) {
++      PFN_vkDestroyDevice destroy =
++         (PFN_vkDestroyDevice)vk->GetDeviceProcAddr(handle, "vkDestroyDevice");
++      if (destroy)
++         destroy(handle, NULL);
++      if (out_res)
++         *out_res = VK_ERROR_OUT_OF_HOST_MEMORY;
++      return NULL;
++   }
++
++   dev->handle = handle;
++   dev->refcount = 1;
++   vkr_allocator_dev_proc_table_init(handle, vk->GetDeviceProcAddr, &dev->vk);
++   return dev;
++}
++
++static struct vkr_allocator_device *
++vkr_allocator_recreate_device(uint32_t idx)
++{
++   VkResult res = VK_SUCCESS;
++   struct vkr_allocator_device *old_dev = vkr_allocator.devices[idx];
++   vkr_allocator.devices[idx] = NULL;
++   vkr_allocator_device_unref(old_dev);
++
++   struct vkr_allocator_device *new_dev =
++      vkr_allocator_create_device(vkr_allocator.physical_devices[idx], &res);
++   if (!new_dev) {
++      virgl_warn("vkr_allocator: failed to recreate device %u (%d)\n", idx, (int)res);
++      return NULL;
++   }
++   vkr_allocator.devices[idx] = new_dev;
++   return new_dev;
++}
++
+ static void
+ vkr_allocator_free_memory(struct vkr_opaque_fd_mem_info *mem_info)
+ {
+-   mem_info->vk->FreeMemory(mem_info->device, mem_info->device_memory, NULL);
++   struct vkr_allocator_device *dev = mem_info->dev;
++   dev->vk.FreeMemory(dev->handle, mem_info->device_memory, NULL);
+    if (mem_info->image != VK_NULL_HANDLE)
+-      mem_info->vk->DestroyImage(mem_info->device, mem_info->image, NULL);
++      dev->vk.DestroyImage(dev->handle, mem_info->image, NULL);
+    list_del(&mem_info->head);
+    free(mem_info);
++   vkr_allocator_device_unref(dev);
+ }
+ 
+ static uint32_t
+@@ -166,14 +265,15 @@ static struct vkr_opaque_fd_mem_info *
+ vkr_allocator_allocate_memory(struct virgl_resource *res)
+ {
+    const uint32_t idx = vkr_allocator_get_dev_idx(res);
+-   if (idx == VKR_ALLOCATOR_MAX_DEVICE_COUNT)
+-      return NULL;
+-
+-   VkDevice dev_handle = vkr_allocator.devices[idx];
+-   if (dev_handle == VK_NULL_HANDLE)
++   if (idx == VKR_ALLOCATOR_MAX_DEVICE_COUNT || vkr_allocator.device_unsupported[idx])
+       return NULL;
+ 
+-   struct vkr_dev_proc_table *vk = &vkr_allocator.proc_tables[idx];
++   struct vkr_allocator_device *dev = vkr_allocator.devices[idx];
++   if (!dev) {
++      dev = vkr_allocator_recreate_device(idx);
++      if (!dev)
++         return NULL;
++   }
+ 
+    int fd = -1;
+    const enum virgl_resource_fd_type fd_type = virgl_resource_export_fd(res, &fd);
+@@ -193,7 +293,8 @@ vkr_allocator_allocate_memory(struct virgl_resource *res)
+    }
+ 
+    VkImage image = VK_NULL_HANDLE;
+-   VkDeviceMemory mem_handle;
++   VkDeviceMemory mem_handle = VK_NULL_HANDLE;
++   VkResult result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ #ifdef _WIN32
+    /* Importing an NT handle does not take it over; the handle stays ours. */
+    HANDLE import_handle = os_get_win32_handle_from_fd(fd);
+@@ -219,23 +320,35 @@ vkr_allocator_allocate_memory(struct virgl_resource *res)
+       .memoryTypeIndex = res->vulkan_info.memory_type_index
+    };
+ 
+-   VkResult result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-   if (res->vulkan_info.dedicated && res->vulkan_info.has_image) {
+-      image = vkr_allocator_create_dedicated_image(dev_handle, vk, &res->vulkan_info.image);
+-      if (image != VK_NULL_HANDLE) {
+-         dedicated_info.image = image;
+-         alloc_info.pNext = &dedicated_info;
+-         result = vk->AllocateMemory(dev_handle, &alloc_info, NULL, &mem_handle);
+-         if (result != VK_SUCCESS) {
+-            vk->DestroyImage(dev_handle, image, NULL);
+-            image = VK_NULL_HANDLE;
++   for (int attempt = 0; attempt < 2; attempt++) {
++      image = VK_NULL_HANDLE;
++      result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      if (res->vulkan_info.dedicated && res->vulkan_info.has_image) {
++         image = vkr_allocator_create_dedicated_image(dev->handle, &dev->vk,
++                                                      &res->vulkan_info.image);
++         if (image != VK_NULL_HANDLE) {
++            dedicated_info.image = image;
++            alloc_info.pNext = &dedicated_info;
++            result = dev->vk.AllocateMemory(dev->handle, &alloc_info, NULL, &mem_handle);
++            if (result != VK_SUCCESS) {
++               dev->vk.DestroyImage(dev->handle, image, NULL);
++               image = VK_NULL_HANDLE;
++            }
+          }
+       }
+-   }
+-   /* not dedicated, or the driver takes the memory without its image */
+-   if (image == VK_NULL_HANDLE) {
+-      alloc_info.pNext = &import_info;
+-      result = vk->AllocateMemory(dev_handle, &alloc_info, NULL, &mem_handle);
++      /* not dedicated, or the driver takes the memory without its image */
++      if (image == VK_NULL_HANDLE && result != VK_ERROR_DEVICE_LOST) {
++         alloc_info.pNext = &import_info;
++         result = dev->vk.AllocateMemory(dev->handle, &alloc_info, NULL, &mem_handle);
++      }
++      if (result == VK_ERROR_DEVICE_LOST && attempt == 0) {
++         virgl_warn("vkr_allocator: device %u lost during AllocateMemory, recreating\n", idx);
++         dev = vkr_allocator_recreate_device(idx);
++         if (!dev)
++            break;
++         continue;
++      }
++      break;
+    }
+    os_close_fd(fd);
+    if (result != VK_SUCCESS)
+@@ -252,7 +365,18 @@ vkr_allocator_allocate_memory(struct virgl_resource *res)
+       .memoryTypeIndex = res->vulkan_info.memory_type_index
+    };
+ 
+-   if (vk->AllocateMemory(dev_handle, &alloc_info, NULL, &mem_handle) != VK_SUCCESS) {
++   for (int attempt = 0; attempt < 2; attempt++) {
++      result = dev->vk.AllocateMemory(dev->handle, &alloc_info, NULL, &mem_handle);
++      if (result == VK_ERROR_DEVICE_LOST && attempt == 0) {
++         virgl_warn("vkr_allocator: device %u lost during AllocateMemory, recreating\n", idx);
++         dev = vkr_allocator_recreate_device(idx);
++         if (!dev)
++            break;
++         continue;
++      }
++      break;
++   }
++   if (result != VK_SUCCESS) {
+       os_close_fd(fd);
+       return NULL;
+    }
+@@ -262,14 +386,14 @@ vkr_allocator_allocate_memory(struct virgl_resource *res)
+ 
+    struct vkr_opaque_fd_mem_info *mem_info = calloc(1, sizeof(*mem_info));
+    if (!mem_info) {
+-      vk->FreeMemory(dev_handle, mem_handle, NULL);
++      dev->vk.FreeMemory(dev->handle, mem_handle, NULL);
+       if (image != VK_NULL_HANDLE)
+-         vk->DestroyImage(dev_handle, image, NULL);
++         dev->vk.DestroyImage(dev->handle, image, NULL);
+       return NULL;
+    }
+ 
+-   mem_info->vk = vk;
+-   mem_info->device = dev_handle;
++   mem_info->dev = dev;
++   vkr_allocator_device_ref(dev);
+    mem_info->device_memory = mem_handle;
+    mem_info->image = image;
+    mem_info->res_id = res->res_id;
+@@ -290,8 +414,8 @@ vkr_allocator_fini(void)
+       vkr_allocator_free_memory(mem_info);
+ 
+    for (uint32_t i = 0; i < vkr_allocator.device_count; i++) {
+-      struct vkr_dev_proc_table *vk = &vkr_allocator.proc_tables[i];
+-      vk->DestroyDevice(vkr_allocator.devices[i], NULL);
++      vkr_allocator_device_unref(vkr_allocator.devices[i]);
++      vkr_allocator.devices[i] = NULL;
+    }
+ 
+    struct vkr_inst_proc_table *vk = &vkr_allocator.proc_table;
+@@ -348,15 +472,6 @@ vkr_allocator_dev_proc_table_init(VkDevice dev_handle,
+ int
+ vkr_allocator_init(void)
+ {
+-#ifdef _WIN32
+-   static const char *required_extensions[] = {
+-      "VK_KHR_external_memory_win32",
+-   };
+-#else
+-   static const char *required_extensions[] = {
+-      "VK_KHR_external_memory_fd",
+-   };
+-#endif
+    struct vkr_inst_proc_table *vk = &vkr_allocator.proc_table;
+    VkResult res;
+ 
+@@ -423,35 +538,13 @@ vkr_allocator_init(void)
+ 
+       memcpy(vkr_allocator.device_uuids[i], id_props.deviceUUID, VK_UUID_SIZE);
+ 
+-      float priority = 1.0;
+-      VkDeviceQueueCreateInfo queue_info = {
+-         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+-         /* Use any queue since we dont really need it.
+-          * We are guaranteed at least one by the spec */
+-         .queueFamilyIndex = 0,
+-         .queueCount = 1,
+-         .pQueuePriorities = &priority
+-      };
+-
+-      VkDeviceCreateInfo dev_info = {
+-         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+-         .queueCreateInfoCount = 1,
+-         .pQueueCreateInfos = &queue_info,
+-         .enabledExtensionCount = ARRAY_SIZE(required_extensions),
+-         .ppEnabledExtensionNames = required_extensions,
+-      };
+-
+-      res = vk->CreateDevice(physical_dev_handle, &dev_info, NULL,
+-                             &vkr_allocator.devices[i]);
++      vkr_allocator.devices[i] = vkr_allocator_create_device(physical_dev_handle, &res);
+       if (res == VK_ERROR_EXTENSION_NOT_PRESENT) {
+-         vkr_allocator.devices[i] = VK_NULL_HANDLE;
++         vkr_allocator.device_unsupported[i] = true;
+          continue;
+-      } else if (res != VK_SUCCESS) {
++      } else if (!vkr_allocator.devices[i]) {
+          goto fail;
+       }
+-
+-      vkr_allocator_dev_proc_table_init(vkr_allocator.devices[i], vk->GetDeviceProcAddr,
+-                                        &vkr_allocator.proc_tables[i]);
+    }
+ 
+    list_inithead(&vkr_allocator.memories);
+@@ -460,10 +553,11 @@ vkr_allocator_init(void)
+ 
+ fail:
+    for (uint32_t i = 0; i < vkr_allocator.device_count; ++i) {
+-      struct vkr_dev_proc_table *dev_vk = &vkr_allocator.proc_tables[i];
+-      dev_vk->DestroyDevice(vkr_allocator.devices[i], NULL);
++      vkr_allocator_device_unref(vkr_allocator.devices[i]);
++      vkr_allocator.devices[i] = NULL;
+    }
+-   vk->DestroyInstance(vkr_allocator.instance, NULL);
++   if (vkr_allocator.instance != VK_NULL_HANDLE)
++      vk->DestroyInstance(vkr_allocator.instance, NULL);
+ 
+    memset(&vkr_allocator, 0, sizeof(vkr_allocator));
+ 
+@@ -488,8 +582,17 @@ vkr_allocator_resource_map(struct virgl_resource *res, void **map, uint64_t *out
+       return -EINVAL;
+ 
+    void *ptr;
+-   if (mem_info->vk->MapMemory(mem_info->device, mem_info->device_memory, 0,
+-                               mem_info->size, 0, &ptr) != VK_SUCCESS) {
++   VkResult map_res = mem_info->dev->vk.MapMemory(
++      mem_info->dev->handle, mem_info->device_memory, 0, mem_info->size, 0, &ptr);
++   if (map_res != VK_SUCCESS) {
++      if (map_res == VK_ERROR_DEVICE_LOST) {
++         const uint32_t idx = vkr_allocator_get_dev_idx(res);
++         if (idx < vkr_allocator.device_count && vkr_allocator.devices[idx] == mem_info->dev) {
++            virgl_warn("vkr_allocator: device %u lost during MapMemory, dropping device\n", idx);
++            vkr_allocator_device_unref(vkr_allocator.devices[idx]);
++            vkr_allocator.devices[idx] = NULL;
++         }
++      }
+       vkr_allocator_free_memory(mem_info);
+       return -EINVAL;
+    }
+@@ -510,7 +613,7 @@ vkr_allocator_resource_map(struct virgl_resource *res, void **map, uint64_t *out
+    if ((uintptr_t)ptr & (page_size - 1)) {
+       virgl_warn("vkr_allocator: mapping of %" PRIu64 " bytes at %p is not page aligned\n",
+                  (uint64_t)mem_info->size, ptr);
+-      mem_info->vk->UnmapMemory(mem_info->device, mem_info->device_memory);
++      mem_info->dev->vk.UnmapMemory(mem_info->dev->handle, mem_info->device_memory);
+       vkr_allocator_free_memory(mem_info);
+       return -EINVAL;
+    }
+@@ -540,7 +643,7 @@ vkr_allocator_resource_unmap(struct virgl_resource *res)
+    if (!mem_info)
+       return -EINVAL;
+ 
+-   mem_info->vk->UnmapMemory(mem_info->device, mem_info->device_memory);
++   mem_info->dev->vk.UnmapMemory(mem_info->dev->handle, mem_info->device_memory);
+ 
+    vkr_allocator_free_memory(mem_info);
+ 

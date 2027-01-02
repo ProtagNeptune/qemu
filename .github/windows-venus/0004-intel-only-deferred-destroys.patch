@@ -1,0 +1,152 @@
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 09b8d32..48630f4 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -512,6 +512,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    }
+ 
+ #ifdef _WIN32
++   mtx_init(&dev->deferred_destroy_mutex, mtx_plain);
+    vkr_win32_device_install_shim(dev);
+ #endif
+ 
+@@ -521,6 +522,10 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+                                         args->pCreateInfo->pQueueCreateInfos);
+    free(all_queue_infos);
+    if (args->ret != VK_SUCCESS) {
++#ifdef _WIN32
++      vkr_win32_device_remove_shim(dev);
++      mtx_destroy(&dev->deferred_destroy_mutex);
++#endif
+       struct vn_device_proc_table *vk = &dev->proc_table;
+       vk->DestroyDevice(dev->base.handle.device, NULL);
+       free(dev);
+@@ -683,8 +688,15 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+     * Only flush if on the worker thread (matching vkr_device_object_destroy
+     * behavior).  Otherwise DestroyDevice will implicitly clean them up.
+     */
+-   if (ctx->on_worker_thread)
++   if (ctx->on_worker_thread) {
+       vkr_win32_flush_deferred_destroys(dev);
++   } else {
++      free(dev->deferred_destroys);
++      dev->deferred_destroys = NULL;
++      dev->deferred_destroy_count = 0;
++      dev->deferred_destroy_capacity = 0;
++   }
++   mtx_destroy(&dev->deferred_destroy_mutex);
+ #endif
+ 
+    mtx_destroy(&dev->object_mutex);
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index 53db49d..9ce7b0d 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -49,6 +49,7 @@ struct vkr_device {
+    PFN_vkImportSemaphoreWin32HandleKHR ImportSemaphoreWin32HandleKHR;
+ 
+    /* Deferred object destruction — see struct vkr_win32_deferred_handle */
++   mtx_t deferred_destroy_mutex;
+    struct vkr_win32_deferred_handle *deferred_destroys;
+    uint32_t deferred_destroy_count;
+    uint32_t deferred_destroy_capacity;
+diff --git a/src/venus/vkr_win32_shim.c b/src/venus/vkr_win32_shim.c
+index cd7bb7d..ecf3513 100644
+--- a/src/venus/vkr_win32_shim.c
++++ b/src/venus/vkr_win32_shim.c
+@@ -17,6 +17,8 @@
+ #include "vkr_device.h"
+ #include "vkr_physical_device.h"
+ 
++#define VKR_VENDOR_ID_INTEL 0x8086
++
+ /*
+  * Device map: lookup vkr_device from raw VkDevice handle.
+  *
+@@ -580,6 +582,7 @@ vkr_win32_ImportSemaphoreFdKHR(
+ static void
+ vkr_win32_defer_destroy(struct vkr_device *dev, VkObjectType type, uint64_t handle)
+ {
++   mtx_lock(&dev->deferred_destroy_mutex);
+    if (dev->deferred_destroy_count >= dev->deferred_destroy_capacity) {
+       uint32_t new_cap = dev->deferred_destroy_capacity
+                             ? dev->deferred_destroy_capacity * 2
+@@ -587,6 +590,7 @@ vkr_win32_defer_destroy(struct vkr_device *dev, VkObjectType type, uint64_t hand
+       struct vkr_win32_deferred_handle *new_arr =
+          realloc(dev->deferred_destroys, new_cap * sizeof(*new_arr));
+       if (!new_arr) {
++         mtx_unlock(&dev->deferred_destroy_mutex);
+          vkr_log("win32 shim: failed to grow deferred destroy list, leaking handle");
+          return;
+       }
+@@ -595,6 +599,7 @@ vkr_win32_defer_destroy(struct vkr_device *dev, VkObjectType type, uint64_t hand
+    }
+    dev->deferred_destroys[dev->deferred_destroy_count++] =
+       (struct vkr_win32_deferred_handle){ .type = type, .handle = handle };
++   mtx_unlock(&dev->deferred_destroy_mutex);
+ }
+ 
+ /*
+@@ -680,38 +685,32 @@ vkr_win32_device_install_shim(struct vkr_device *dev)
+          vk->ImportSemaphoreFdKHR = vkr_win32_ImportSemaphoreFdKHR;
+    }
+ 
+-   /* --- Intel driver workaround shims --- */
+-   vk->CreateDescriptorSetLayout = vkr_win32_CreateDescriptorSetLayout;
+-
+-   /* --- Deferred destruction shims ---
++   /* --- Intel driver workaround shims ---
+     *
+-    * Replace all Destroy/Free functions with shims that record the
+-    * handle for later destruction instead of calling the driver
+-    * immediately.  This prevents the Intel driver from recycling
+-    * handle values and hitting its stale-cache bug.
++    * Only enable the push-descriptor and deferred-destruction shims on Intel
++    * GPUs. Running deferred destruction on AMD or NVIDIA leaks handles
++    * unboundedly for long-lived contexts such as the guest desktop compositor.
+     */
+-   /* Defer destruction of lightweight metadata objects whose handles
+-    * are commonly recycled by the Intel driver.  Heavy resource types
+-    * (Buffer, Image, DeviceMemory) are NOT deferred — keeping them
+-    * alive would exhaust GPU memory.  Similarly, pool types (CommandPool,
+-    * DescriptorPool) manage sub-resources and are left alone.
+-    */
+-   vk->DestroyDescriptorSetLayout = vkr_win32_DestroyDescriptorSetLayout;
+-   vk->DestroyPipelineLayout = vkr_win32_DestroyPipelineLayout;
+-   vk->DestroyPipeline = vkr_win32_DestroyPipeline;
+-   vk->DestroyRenderPass = vkr_win32_DestroyRenderPass;
+-   vk->DestroyShaderModule = vkr_win32_DestroyShaderModule;
+-   vk->DestroyFramebuffer = vkr_win32_DestroyFramebuffer;
+-   vk->DestroySampler = vkr_win32_DestroySampler;
+-   vk->DestroyImageView = vkr_win32_DestroyImageView;
+-   vk->DestroyBufferView = vkr_win32_DestroyBufferView;
+-   vk->DestroyDescriptorUpdateTemplate = vkr_win32_DestroyDescriptorUpdateTemplate;
+-   vk->DestroySamplerYcbcrConversion = vkr_win32_DestroySamplerYcbcrConversion;
+-   vk->DestroyPipelineCache = vkr_win32_DestroyPipelineCache;
+-   vk->DestroyEvent = vkr_win32_DestroyEvent;
+-   vk->DestroyQueryPool = vkr_win32_DestroyQueryPool;
+-   if (vk->DestroyAccelerationStructureKHR)
+-      vk->DestroyAccelerationStructureKHR = vkr_win32_DestroyAccelerationStructureKHR;
++   if (dev->physical_device->properties.vendorID == VKR_VENDOR_ID_INTEL) {
++      vk->CreateDescriptorSetLayout = vkr_win32_CreateDescriptorSetLayout;
++
++      vk->DestroyDescriptorSetLayout = vkr_win32_DestroyDescriptorSetLayout;
++      vk->DestroyPipelineLayout = vkr_win32_DestroyPipelineLayout;
++      vk->DestroyPipeline = vkr_win32_DestroyPipeline;
++      vk->DestroyRenderPass = vkr_win32_DestroyRenderPass;
++      vk->DestroyShaderModule = vkr_win32_DestroyShaderModule;
++      vk->DestroyFramebuffer = vkr_win32_DestroyFramebuffer;
++      vk->DestroySampler = vkr_win32_DestroySampler;
++      vk->DestroyImageView = vkr_win32_DestroyImageView;
++      vk->DestroyBufferView = vkr_win32_DestroyBufferView;
++      vk->DestroyDescriptorUpdateTemplate = vkr_win32_DestroyDescriptorUpdateTemplate;
++      vk->DestroySamplerYcbcrConversion = vkr_win32_DestroySamplerYcbcrConversion;
++      vk->DestroyPipelineCache = vkr_win32_DestroyPipelineCache;
++      vk->DestroyEvent = vkr_win32_DestroyEvent;
++      vk->DestroyQueryPool = vkr_win32_DestroyQueryPool;
++      if (vk->DestroyAccelerationStructureKHR)
++         vk->DestroyAccelerationStructureKHR = vkr_win32_DestroyAccelerationStructureKHR;
++   }
+ 
+    AcquireSRWLockExclusive(&vkr_win32_devices_lock);
+    if (vkr_win32_device_count == vkr_win32_device_capacity) {
